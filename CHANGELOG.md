@@ -2,6 +2,29 @@
 
 Formato [Keep a Changelog](https://keepachangelog.com/it/1.1.0/), versioni [SemVer](https://semver.org/lang/it/).
 
+## [1.0.0-rc.16] - 2026-12-29 · Beta
+
+### Aggiunto
+
+- La rete si installa da sola e resta in background ([ADR 0020](docs/adr/0020-rete-in-background.md)). macOS: un servizio incluso in Falco, senza app né icona di Tailscale, con la password chiesta una volta. Windows: lo fa l'installer di Falco, senza l'icona di Tailscale all'avvio. Un Tailscale già presente viene riusato.
+
+### Corretto
+
+- Espellere un ospite chiude solo la sua sessione, su tutte le sue associazioni; per rientrare deve farsi accettare.
+- Rimuovere o bloccare un amico revoca tutte le sue associazioni e chiude la sessione in corso; se non stai condividendo, la revoca avviene alla condivisione successiva.
+- Il posto di un ospite sparito (PC spento, Falco chiuso di colpo) si libera dopo qualche minuto.
+- Togliere tastiera, mouse o controller a un ospite rilascia i tasti premuti e scollega il controller virtuale (da provare con un controller vero).
+- Cambiando qualità, l'uscita precedente poteva arrivare dopo il nuovo ingresso e toglierti dalla sessione.
+- macOS: il servizio partiva ma restava irraggiungibile («Servizio fermo») per un errore nella creazione del socket; ora riparte anche dopo una chiusura improvvisa.
+- macOS: due icone di Falco nel Dock; il servizio in background ora non ne ha una, nemmeno per un attimo all'avvio.
+- macOS: comandi della finestra allineati alla barra in alto; il testo dello stato a destra non viene più tagliato.
+- macOS: i link `falco://` erano ignorati; lo stream usa i pixel reali degli schermi Retina.
+- Controller PlayStation dell'ospite non visti da molti giochi: arrivano all'host come Xbox 360 ([ADR 0019](docs/adr/0019-controller-xbox-360.md)). Da provare con un DualSense; serve aggiornare l'host.
+- Durante «Entra» la finestra non riceveva altri aggiornamenti fino a 3 minuti.
+- Se il servizio si ferma, la finestra lo riavvia da sola con attese crescenti.
+- «Esci» aspetta che il motore di condivisione sia davvero chiuso.
+- Un ospite che rientrava poteva essere respinto per sessione piena; gli ospiti restavano in elenco dopo lo stop dell'host.
+
 ## [1.0.0-rc.15] - 2026-11-20 · Beta
 
 ### Corretto

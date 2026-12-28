@@ -1,95 +1,139 @@
 name: Release
 
-# Un tag vX.Y.Z costruisce, firma e pubblica i pacchetti con il manifest dell'updater.
+# Un tag beta-X.Y.Z o vX.Y.Z costruisce l'installer Windows con il Sunshine di Falco, lo firma per
+# l'updater, pubblica la release e poi ci aggiunge il pacchetto Mac (macos.yml).
+# Avviato a mano costruisce solo l'installer, come prova: non pubblica nulla.
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "beta-*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build:
-    name: Pacchetto · ${{ matrix.name }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc }
-          - { name: macos-arm64, os: macos-latest, target: aarch64-apple-darwin }
-          - { name: macos-x64, os: macos-15-intel, target: x86_64-apple-darwin }
-    runs-on: ${{ matrix.os }}
+  sunshine:
+    name: Sunshine di Falco
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: target/sunshine
+          key: sunshine-${{ hashFiles('engines/patches/sunshine/*.patch', 'scripts/build-sunshine.sh') }}
+      - uses: msys2/setup-msys2@v2
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          msystem: UCRT64
+          update: true
+          install: git
+      # Compila anche i test delle nostre patch e li esegue
+      - name: Compilazione e test
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        env:
+          FALCO_SUNSHINE_TESTS: "ON"
+          FALCO_JOBS: "4"
+          MSYS2_ARG_CONV_EXCL: ""
+        run: |
+          export FALCO_SUNSHINE_SRC="$(cygpath -u "$RUNNER_TEMP")/falco-sunshine"
+          bash scripts/build-sunshine.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sunshine
+          path: target/sunshine/sunshine.exe
+          if-no-files-found: error
+
+  windows:
+    name: Pacchetto · windows-x64
+    needs: sunshine
+    runs-on: windows-2022
     env:
       # Chiave minisign dell'updater (segreti del repository, ADR 0008)
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: apps/ui/package-lock.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: sunshine
+          path: target/sunshine
 
-      - name: Core
-        run: cargo build --release -p falco-core --target ${{ matrix.target }}
-
-      - name: Sidecar del core
-        shell: bash
-        run: |
-          mkdir -p apps/ui/src-tauri/binaries
-          ext=""; [[ "${{ runner.os }}" == "Windows" ]] && ext=".exe"
-          cp "target/${{ matrix.target }}/release/falco-core$ext" "apps/ui/src-tauri/binaries/falco-core-${{ matrix.target }}$ext"
-
-      # Motori: i fork compilati (engines/) quando ci sono; per ora i pacchetti ufficiali
-      - name: Motori (Windows)
-        if: runner.os == 'Windows'
+      # File di contorno ufficiali, stessa versione del nostro Sunshine; SHA-256 fissati
+      - name: Motori
         shell: pwsh
         run: |
-          choco install sunshine moonlight-qt -y --no-progress
-          ./scripts/stage-engines.ps1 -Profile release
-          New-Item -ItemType Directory -Force target/${{ matrix.target }}/release | Out-Null
-          Copy-Item -Recurse -Force target/release/engines target/${{ matrix.target }}/release/
+          $ErrorActionPreference = "Stop"
+          function Get-Engine($url, $sha, $out) {
+            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile "$out.zip"
+            if ((Get-FileHash "$out.zip" -Algorithm SHA256).Hash -ne $sha) { throw "SHA-256 inatteso: $url" }
+            Expand-Archive "$out.zip" $out
+          }
+          $s = Join-Path $env:RUNNER_TEMP "sunshine-official"; $m = Join-Path $env:RUNNER_TEMP "moonlight-official"
+          Get-Engine "https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-AMD64-lite.zip" "233008E46F4C0E501A586CBFD6C4FD4A4C0D414A0B5FC7F13C070EB92EC3824B" $s
+          Get-Engine "https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/MoonlightPortable-x64-6.2.0.zip" "6F91D268B41ED5CA8066D9D7578DC403B8DB190991FF48F00B1700465F8F7EBF" $m
+          ./scripts/stage-engines.ps1 -Profile release -SunshineDir (Join-Path $s "Sunshine") -MoonlightDir $m
+          # Mai pubblicare per sbaglio il motore ufficiale: senza patch gli ospiti non hanno permessi
+          $a = (Get-FileHash target/sunshine/sunshine.exe).Hash; $b = (Get-FileHash target/release/engines/sunshine/sunshine.exe).Hash
+          if ($a -ne $b) { throw "nel pacchetto non c'è il Sunshine di Falco" }
 
-      - name: Interfaccia e pacchetto
-        working-directory: apps/ui
+      - name: Prova del motore
+        shell: pwsh
+        run: |
+          $out = (& target/release/engines/sunshine/sunshine.exe --version 2>&1 | Out-String)
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { throw "sunshine.exe non parte ($LASTEXITCODE)" }
+
+      - name: Pacchetto
+        shell: pwsh
+        run: ./scripts/package.ps1 -SkipEngines -HubUrl https://falcoapp.pages.dev
+
+      - name: Firma per l'updater
         shell: bash
         run: |
-          npm ci
-          bundles="nsis"; [[ "${{ runner.os }}" == "macOS" ]] && bundles="app,dmg"
-          npx tauri build --target ${{ matrix.target }} --bundles "$bundles" --config src-tauri/tauri.bundle.json --config '{"bundle":{"createUpdaterArtifacts":true}}'
-
+          mkdir -p dist && cp target/release/bundle/nsis/*-setup.exe dist/
+          (cd apps/ui && npx tauri signer sign "$(ls "$GITHUB_WORKSPACE"/dist/*-setup.exe)")
+          test -s dist/*-setup.exe.sig && ls -la dist
       - uses: actions/upload-artifact@v4
         with:
-          name: bundle-${{ matrix.name }}
-          path: |
-            target/${{ matrix.target }}/release/bundle/nsis/*.exe
-            target/${{ matrix.target }}/release/bundle/nsis/*.sig
-            target/${{ matrix.target }}/release/bundle/dmg/*.dmg
-            target/${{ matrix.target }}/release/bundle/macos/*.tar.gz
-            target/${{ matrix.target }}/release/bundle/macos/*.sig
+          name: windows
+          path: dist/*
 
   publish:
-    needs: build
+    name: Pubblicazione
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: windows
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          name: windows
           path: dist
-          merge-multiple: true
-      - name: Manifest dell'updater
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          find dist -type f -exec mv {} dist/ \; 2>/dev/null || true
-          node scripts/make-manifest.mjs "${GITHUB_REF_NAME}" \
-            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}" dist
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
-          generate_release_notes: true
+          tag="$GITHUB_REF_NAME"; version="${tag#beta-}"; version="${version#v}"
+          grep -q "^version = \"$version\"" Cargo.toml || { echo "il tag $tag non corrisponde alla versione"; exit 1; }
+          awk -v v="## [$version]" 'index($0, v) == 1 { on = 1; next } /^## \[/ { on = 0 } on' CHANGELOG.md > notes.md
+          node scripts/make-manifest.mjs "$version" "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag" dist "$(cat notes.md)"
+          title="Falco $version"
+          [[ "$version" == *-rc.* ]] && title="Falco ${version%%.0-*} Beta (${version#*-})"
+          # «latest»: l'updater legge releases/latest/download/latest.json
+          gh release create "$tag" dist/* --verify-tag --latest --title "$title" --notes-file notes.md
+
+  mac:
+    needs: publish
+    uses: ./.github/workflows/macos.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets: inherit

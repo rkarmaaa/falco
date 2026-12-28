@@ -24,8 +24,11 @@ fn name(ep: &IpcEndpoint) -> io::Result<Name<'static>> {
 
 /// Crea il listener del core. Fallisce se un altro core è già in ascolto.
 pub fn listen() -> io::Result<Listener> {
-    let ep = ipc_endpoint();
-    let opts = ListenerOptions::new().name(name(&ep)?);
+    listen_at(&ipc_endpoint())
+}
+
+fn listen_at(ep: &IpcEndpoint) -> io::Result<Listener> {
+    let opts = ListenerOptions::new().name(name(ep)?);
 
     #[cfg(windows)]
     let opts = {
@@ -39,16 +42,34 @@ pub fn listen() -> io::Result<Listener> {
 
     #[cfg(unix)]
     let opts = {
-        use interprocess::os::unix::local_socket::ListenerOptionsExt;
-        if let IpcEndpoint::Path(p) = &ep
-            && let Some(dir) = p.parent()
-        {
-            std::fs::create_dir_all(dir)?;
+        if let IpcEndpoint::Path(p) = ep {
+            if let Some(dir) = p.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            remove_stale_socket(p)?;
         }
-        opts.mode(0o600).reclaim_name(true)
+        opts.reclaim_name(true)
     };
 
-    opts.create_tokio()
+    let listener = opts.create_tokio()?;
+    // I permessi si mettono sul file e non con `ListenerOptions::mode`: quello usa `fchmod` sul
+    // socket, che macOS rifiuta (`Unsupported`), e il core restava acceso senza IPC
+    #[cfg(unix)]
+    if let IpcEndpoint::Path(p) = ep {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(listener)
+}
+
+/// Un core chiuso male (crash, `process::exit`) lascia il file del socket e il successivo
+/// fallirebbe con «indirizzo già in uso». Si toglie solo se nessuno risponde.
+#[cfg(unix)]
+fn remove_stale_socket(path: &std::path::Path) -> io::Result<()> {
+    match std::os::unix::net::UnixStream::connect(path) {
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => std::fs::remove_file(path),
+        _ => Ok(()),
+    }
 }
 
 /// Connessione al core in esecuzione.
@@ -59,4 +80,32 @@ pub async fn connect() -> io::Result<Stream> {
 /// Divide uno stream in lettura e scrittura.
 pub fn split(stream: Stream) -> (RecvHalf, SendHalf) {
     tokio::io::split(stream)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn socket_is_private_and_survives_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sock");
+        let ep = IpcEndpoint::Path(path.clone());
+        // File lasciato da un core chiuso male: la chiusura del listener di std non lo toglie
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+
+        let listener = listen_at(&ep).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(Stream::connect(name(&ep).unwrap()).await.is_ok());
+
+        // Un core vivo non si scalza
+        assert!(listen_at(&ep).is_err());
+        assert!(path.exists());
+        drop(listener);
+        assert!(!path.exists());
+    }
 }

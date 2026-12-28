@@ -190,9 +190,9 @@ pub fn generate_conf(s: &HostSettings, gpu: GpuVendor, platform: Platform) -> St
     match platform {
         Platform::MacOs => put("vt_realtime", "enabled".into()),
         Platform::Windows => {
-            // Automatico: DualSense e DualShock diventano un DualShock 4 (touchpad e giroscopio),
-            // tutti gli altri un Xbox 360, che i giochi su Windows riconoscono sempre
-            put("gamepad", "auto".into());
+            // Ogni controller degli ospiti diventa un Xbox 360 (ADR 0019). Con «auto» DualSense e
+            // DualShock diventavano un DualShock 4, che non è XInput: molti giochi non lo vedono
+            put("gamepad", "x360".into());
             if s.audio_onscreen {
                 put("audio_capture", "onscreen".into());
             }
@@ -261,7 +261,7 @@ mod tests {
             "fec_percentage = 20",
             "amd_usage = ultralowlatency",
             "amd_rc = cbr",
-            "gamepad = auto",
+            "gamepad = x360",
             "origin_web_ui_allowed = pc",
             "min_log_level = 3",
             "system_tray = disabled",

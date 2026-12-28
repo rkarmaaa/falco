@@ -1,11 +1,12 @@
 //! Collegamento persistente al core, con riconnessione automatica.
 
 use std::collections::HashMap;
+use std::process::{Child, Command};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use falco_proto::ipc::{Incoming, Request, RpcError, to_line};
+use falco_proto::ipc::{Incoming, Request, RpcError, events, to_line};
 use falco_proto::transport::{self, SendHalf};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};
@@ -79,29 +80,65 @@ impl CoreLink {
     }
 }
 
-/// Ciclo di vita del collegamento: connetti, leggi, riconnetti.
-/// Avvia il core accanto alla UI se non è in esecuzione (collegamento del menu Start).
-fn start_core() {
+/// Avvia il core accanto alla UI se non è in esecuzione (collegamento del menu Start, Launchpad).
+fn start_core() -> Option<Child> {
     let exe = std::env::current_exe().ok().and_then(|p| {
         p.parent().map(|d| d.join(if cfg!(windows) { "falco-core.exe" } else { "falco-core" }))
     });
-    if let Some(exe) = exe.filter(|e| e.is_file()) {
-        // --autostart: il core non apre un'altra finestra
-        let _ = std::process::Command::new(exe).arg("--autostart").spawn();
+    // --autostart: il core non apre un'altra finestra
+    Command::new(exe.filter(|e| e.is_file())?).arg("--autostart").spawn().ok()
+}
+
+/// Riavvia il core quando non risponde, sempre più di rado se continua a chiudersi. Prima lo si
+/// avviava una volta sola: se poi si chiudeva, riaprire Falco portava solo in primo piano la
+/// finestra già aperta e il servizio restava fermo.
+#[derive(Default)]
+struct Starter {
+    child: Option<Child>,
+    tried: Option<Instant>,
+    failures: u32,
+}
+
+impl Starter {
+    /// Pausa prima del prossimo avvio: subito, poi 4, 8, 16… fino a 60 secondi.
+    fn pause(failures: u32) -> Duration {
+        match failures {
+            0 => Duration::ZERO,
+            n => Duration::from_secs((2u64 << n.min(5)).min(60)),
+        }
+    }
+
+    /// Avvia il core se serve; `true` se lo ha appena avviato.
+    fn start(&mut self) -> bool {
+        // Processo ancora vivo: si sta avviando (portachiavi, prova degli encoder), non se ne apre un altro
+        if self.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) {
+            return false;
+        }
+        if self.tried.is_some_and(|t| t.elapsed() < Self::pause(self.failures)) {
+            return false;
+        }
+        self.child = start_core();
+        self.tried = Some(Instant::now());
+        self.failures += 1;
+        self.child.is_some()
+    }
+
+    fn connected(&mut self) {
+        self.failures = 0;
     }
 }
 
+/// Ciclo di vita del collegamento: connetti, leggi, riconnetti.
 pub async fn run(link: Arc<CoreLink>, app: AppHandle) {
-    let mut started = false;
+    let mut starter = Starter::default();
     loop {
         let conn = transport::connect().await;
-        if conn.is_err() && !started {
-            started = true;
-            start_core();
+        if conn.is_err() && starter.start() {
             tokio::time::sleep(Duration::from_millis(800)).await;
             continue;
         }
         if let Ok(stream) = conn {
+            starter.connected();
             let (rx, tx) = transport::split(stream);
             *link.writer.lock().await = Some(tx);
             link.connected.store(true, Ordering::Relaxed);
@@ -119,6 +156,8 @@ pub async fn run(link: Arc<CoreLink>, app: AppHandle) {
                             });
                         }
                     }
+                    // Il core si chiude (tray «Esci», aggiornamento): la finestra lo segue
+                    Ok(Incoming::Notification(n)) if n.method == events::APP_QUIT => app.exit(0),
                     Ok(Incoming::Notification(n)) => {
                         let _ = app.emit("core://event", n);
                     }
@@ -140,6 +179,14 @@ pub async fn run(link: Arc<CoreLink>, app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_restarts_slow_down() {
+        assert_eq!(Starter::pause(0), Duration::ZERO);
+        assert_eq!(Starter::pause(1), Duration::from_secs(4));
+        assert_eq!(Starter::pause(3), Duration::from_secs(16));
+        assert_eq!(Starter::pause(50), Duration::from_secs(60));
+    }
 
     #[test]
     fn long_requests_get_time_to_finish() {

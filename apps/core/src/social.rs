@@ -106,7 +106,7 @@ pub fn my_devices(net: &falco_net::NetStatus) -> Vec<Device> {
     let Some(id) = net.self_node_id.clone() else { return Vec::new() };
     vec![Device {
         node_id: id,
-        name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "falco".into()).to_lowercase(),
+        name: crate::platform::device_name(),
         os: if cfg!(windows) { "windows" } else { "macOS" }.into(),
         can_host: true,
     }]
@@ -128,6 +128,7 @@ pub fn my_presence(c: &Core) -> Presence {
         }),
         profile_updated_at: c.me.as_ref().map(|m| m.updated_at()).unwrap_or(0),
         sunshine_port: cfg.network.sunshine_base_port,
+        in_your_session: None,
     }
 }
 
@@ -478,6 +479,17 @@ pub async fn reach(shared: &Shared, id: &str) -> Option<String> {
     c.live.get(id).filter(|l| l.presence.is_some()).and_then(|l| l.address.clone())
 }
 
+/// Presenza di un amico chiesta adesso, senza toccare quella in memoria; `None` se non risponde.
+pub async fn ask_presence(shared: &Shared, id: &str) -> Option<Presence> {
+    let (me, t) = {
+        let c = shared.lock().await;
+        let f = c.db.friend(id).ok().flatten()?;
+        (c.me.as_ref()?.identity.clone(), Target { etag: None, ..target(&c, &f) })
+    };
+    let p = tokio::task::spawn_blocking(move || probe(&me, &t)).await.ok().flatten()?;
+    serde_json::from_slice(&p.body).ok().filter(|_| p.ok())
+}
+
 /// Annuncia a un amico il nodo Tailscale attuale di questo PC (ADR 0018).
 async fn announce_device(shared: &Shared, me: &Identity, address: &str) -> bool {
     let ts = shared.lock().await.net.clone();
@@ -598,9 +610,9 @@ pub fn is_tailnet(ip: IpAddr) -> bool {
 /// Rimuove o blocca un amico (§5): rifiuto immediato, revoca del pairing, avviso all'amico.
 /// La revoca della condivisione Tailscale resta manuale finché l'API non la consente (ADR 0009).
 pub async fn remove_friend(shared: &Shared, id: &str, block: bool) {
-    let (me, address, client) = {
+    let (me, address) = {
         let mut c = shared.lock().await;
-        let client = c.db.permissions(id).ok().flatten().and_then(|p| p.2);
+        crate::access::mark_revoked(&mut c, id);
         let address = c.live.get(id).and_then(|l| l.address.clone());
         if block {
             let _ = c.db.set_friend_state(id, FriendState::Blocked);
@@ -609,11 +621,9 @@ pub async fn remove_friend(shared: &Shared, id: &str, block: bool) {
         }
         c.live.remove(id);
         emit_friends(&c);
-        (c.me.as_ref().map(|m| m.identity.clone()), address, client)
+        (c.me.as_ref().map(|m| m.identity.clone()), address)
     };
-    if let (Some(uuid), Some(api)) = (client, shared.lock().await.host.api()) {
-        let _ = tokio::task::spawn_blocking(move || api.unpair(&uuid)).await;
-    }
+    crate::access::revoke_pending(shared).await;
     if let (Some(me), Some(addr)) = (me, address) {
         let _ = tokio::task::spawn_blocking(move || {
             fpp_call(

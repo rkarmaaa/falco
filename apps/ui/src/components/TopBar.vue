@@ -73,10 +73,10 @@ async function win() {
       </button>
     </nav>
 
-    <div class="right" data-tauri-drag-region>
+    <div class="right" :class="{ flush: showControls }" data-tauri-drag-region>
       <span class="net" :class="net.level" :title="net.text" role="status">
         <span class="dot" aria-hidden="true" />
-        {{ net.text }}
+        <span class="text">{{ net.text }}</span>
       </span>
       <div v-if="showControls" class="controls">
         <button type="button" class="control" :aria-label="t('app.minimize')" @click="win().then((w) => w.minimize())">
@@ -115,6 +115,7 @@ async function win() {
 
   .brand {
     display: flex;
+    flex: none;
     align-items: center;
     gap: $sp-2;
     font-weight: 700;
@@ -138,6 +139,7 @@ async function win() {
 
   .tabs {
     display: flex;
+    flex: none;
     gap: 2px;
     padding: 3px;
     border: 1px solid $line;
@@ -217,21 +219,35 @@ async function win() {
     align-items: center;
     justify-content: flex-end;
     gap: $sp-3;
+    min-width: 0;
     height: 100%;
+    padding-right: $sp-4;
+
+    // Con i pulsanti della finestra (Windows) la X tocca il bordo
+    &.flush {
+      padding-right: 0;
+    }
 
     .net {
       display: flex;
       align-items: center;
       gap: 6px;
+      min-width: 0;
       font-size: 12px;
       color: $text-3;
       white-space: nowrap;
 
       .dot {
+        flex: none;
         width: 7px;
         height: 7px;
         border-radius: $r-pill;
         background: $ok;
+      }
+
+      .text {
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
 
       &.warn .dot {
@@ -270,8 +286,9 @@ async function win() {
     }
   }
 
+  // Semafori di macOS: centrati sulla barra con `trafficLightPosition` (tauri.macos.conf.json)
   &.mac {
-    padding-left: 84px;
+    padding-left: 92px;
   }
 
   @include mq(sm) {

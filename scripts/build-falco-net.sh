@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Compila falco-net: il servizio di rete di Falco per macOS (ADR 0020), cioè `tailscaled` open
+# source (BSD-3) con la CLI nello stesso file, alla versione fissata qui. Serve solo Go.
+# Uso: scripts/build-falco-net.sh [arm64|amd64|universal]   (default: universal)
+# Risultato: target/macos-helpers/falco-net e la sua licenza.
+set -euo pipefail
+
+version="1.106.8"
+root="$(cd "$(dirname "$0")/.." && pwd)"
+out="$root/target/macos-helpers"
+work="$root/target/falco-net"
+arch="${1:-universal}"
+[[ "$arch" == universal ]] && archs=(arm64 amd64) || archs=("$arch")
+
+command -v go >/dev/null || { echo "Serve Go: https://go.dev/dl/" >&2; exit 1; }
+mkdir -p "$out" "$work"
+# Go verifica i sorgenti con la somma pubblica (sum.golang.org)
+src="$(cd "$work" && go mod download -json "tailscale.com@v$version" | sed -n 's/.*"Dir": "\(.*\)".*/\1/p')"
+[[ -d "$src" ]] || { echo "sorgenti di Tailscale $version non scaricati" >&2; exit 1; }
+
+bins=()
+for a in "${archs[@]}"; do
+  (cd "$src" && CGO_ENABLED=0 GOOS=darwin GOARCH="$a" go build -trimpath -tags ts_include_cli \
+    -ldflags "-s -w -X tailscale.com/version.longStamp=$version-falco -X tailscale.com/version.shortStamp=$version" \
+    -o "$work/falco-net-$a" ./cmd/tailscaled)
+  bins+=("$work/falco-net-$a")
+done
+lipo -create -output "$out/falco-net" "${bins[@]}"
+install -m 644 "$src/LICENSE" "$out/falco-net-LICENSE.txt"
+echo "ok  $out/falco-net ($version, $(lipo -archs "$out/falco-net"))"

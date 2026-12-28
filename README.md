@@ -129,8 +129,8 @@ Installer per Windows (core, interfaccia, motori e regole firewall in un solo fi
 powershell -File scripts/package.ps1
 ```
 
-Un tag `vX.Y.Z` avvia [release.yml](.github/workflows/release.yml): pacchetti firmati per l'aggiornamento automatico e `latest.json` su GitHub Releases.
+Un tag `beta-X.Y.Z` o `vX.Y.Z` avvia [release.yml](.github/workflows/release.yml): pacchetti firmati per l'aggiornamento automatico e `latest.json` su GitHub Releases.
 
 ## Licenza
 
-Falco è software libero sotto licenza [GPL-3.0](LICENSE), come Sunshine e Moonlight da cui deriva. Tailscale è il client ufficiale, installato da Falco in automatico; ognuno usa il proprio account. Nome, logo e icone sono originali.
+Falco è software libero sotto licenza [GPL-3.0](LICENSE), come Sunshine e Moonlight da cui deriva. La rete è Tailscale, preparata da Falco in automatico: su Windows il client ufficiale, su macOS il suo servizio open source (BSD-3) incluso nel pacchetto. Nome, logo e icone sono originali.

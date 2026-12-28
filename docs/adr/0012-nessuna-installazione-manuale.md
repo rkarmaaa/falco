@@ -1,6 +1,6 @@
 # 0012 · Nessuna installazione manuale per l'utente
 
-- **Stato**: accettato — opzione A implementata (`tailscale.install`: pacchetto ufficiale, firma verificata, una conferma di sistema); `tsnet` resta da valutare
+- **Stato**: accettato — opzione A implementata (`tailscale.install`: pacchetto ufficiale, firma verificata, una conferma di sistema); `tsnet` resta da valutare. Su macOS sostituita dall'[ADR 0020](0020-rete-in-background.md)
 - **Data**: 2026-11-18
 - **Sezioni della specifica**: §1, §3, §9, §14, §19
 

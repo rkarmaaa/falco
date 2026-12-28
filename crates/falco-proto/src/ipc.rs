@@ -97,6 +97,8 @@ pub mod events {
     pub const UPDATE_AVAILABLE: &str = "update.available";
     pub const UPDATE_PROGRESS: &str = "update.progress";
     pub const UI_OPEN_LINK: &str = "ui.openLink";
+    /// Il core si chiude (tray «Esci», aggiornamento): si chiude anche la finestra.
+    pub const APP_QUIT: &str = "app.quit";
     /// Errore di un'attività di sfondo (host, pairing, inviti, sessioni, aggiornamenti).
     pub const ERROR_OCCURRED: &str = "error.occurred";
 }

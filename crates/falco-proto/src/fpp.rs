@@ -87,6 +87,10 @@ pub struct Presence {
     pub profile_updated_at: i64,
     /// Porta base di Sunshine dell'host.
     pub sunshine_port: u16,
+    /// Chi risponde sta giocando dal PC di chi chiede? Così l'host libera il posto di un ospite
+    /// sparito. Assente nelle versioni che non lo dicono.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_your_session: Option<bool>,
 }
 
 pub const DEFAULT_PRESENCE_PORT: u16 = 47900;

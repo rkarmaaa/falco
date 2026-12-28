@@ -27,9 +27,14 @@ fi
 git -C "$src" fetch --quiet origin "$commit" || true
 if ! git -C "$src" rev-parse --verify --quiet falco/main >/dev/null; then
   git -C "$src" checkout -b falco/main "$commit"
-  git -C "$src" -c user.name=falco -c user.email=falco@localhost am "$patches"/*.patch
 fi
 git -C "$src" checkout --quiet falco/main
+# Solo le patch che mancano: il ramo può venire da una build precedente
+applied="$(git -C "$src" rev-list --count "$commit..falco/main")"
+all=("$patches"/*.patch)
+if ((applied < ${#all[@]})); then
+  git -C "$src" -c user.name=falco -c user.email=falco@localhost am "${all[@]:applied}"
+fi
 git -C "$src" submodule update --init --recursive --depth 1 --jobs 8
 
 # Node nativo per il frontend (quello di MSYS2 non è supportato da Sunshine)
@@ -45,7 +50,7 @@ build() { ninja -C "$src/cmake-build-release" -j "${FALCO_JOBS:-8}" "$@" || ninj
 build sunshine
 if [[ "${FALCO_SUNSHINE_TESTS:-OFF}" == ON ]]; then
   build test_sunshine
-  "$src/cmake-build-release/tests/test_sunshine.exe" --gtest_filter='AudioOnscreenTest.*'
+  "$src/cmake-build-release/tests/test_sunshine.exe" --gtest_filter='AudioOnscreenTest.*:InputGamepadSessionTest.*'
 fi
 
 mkdir -p "$out"

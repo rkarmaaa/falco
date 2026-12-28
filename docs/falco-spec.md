@@ -823,7 +823,7 @@ Windows 11 è la piattaforma host completa; macOS è un client completo e un hos
 | Encoder | AMF (AMD), NVENC (NVIDIA), Quick Sync (Intel) | VideoToolbox |
 | Controller virtuali | Sì, Xbox 360 tramite il driver installato con Sunshine | No: limite della piattaforma |
 | Permessi di sistema | Regole firewall create dall'installer | Registrazione schermo, Accessibilità, Rete locale, Notifiche: ognuno spiegato prima della richiesta |
-| Tailscale | MSI ufficiale installato in silenzio da Falco; CLI `tailscale.exe` | Versione Standalone installata da Falco; il core cerca la CLI dentro `Tailscale.app` |
+| Tailscale | MSI ufficiale installato in silenzio da Falco; CLI `tailscale.exe` | Servizio `falco-net` incluso in Falco (ADR 0020); un `Tailscale.app` già presente ha la precedenza |
 | Link `falco://` | Plugin deep-link di Tauri, registrato nel registro | `CFBundleURLTypes` nell'`Info.plist` |
 | Avvio con il sistema | Plugin autostart, avvio nel tray | `SMAppService` come elemento di login |
 | Firma del codice | Certificato di firma del codice (per esempio Azure Trusted Signing); senza, SmartScreen avvisa | Apple Developer Program, Hardened Runtime, notarizzazione di ogni binario annidato |

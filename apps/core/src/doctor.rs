@@ -139,7 +139,7 @@ fn bandwidth(me: &Identity, addr: &str) -> Option<f64> {
         social::fpp_call(me, "GET", addr, "/v1/speedtest", None, None, Duration::from_secs(8))
             .ok()?;
     let secs = t0.elapsed().as_secs_f64();
-    (status == 200 && secs > 0.0).then(|| body.len() as f64 * 8.0 / secs / 1_000_000.0)
+    (status == 200 && secs > 0.0).then_some(body.len() as f64 * 8.0 / secs / 1_000_000.0)
 }
 
 /// Jitter e perdite: 200 pacchetti UDP a 5 ms verso l'eco dell'amico.

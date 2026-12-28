@@ -36,19 +36,19 @@ Account personale `rkarmaaa`, repository `rkarmaaa/falco` (nessuna organizzazion
 ## Pubblicare una versione
 
 1. Aggiorna `version` in `Cargo.toml`, `apps/ui/package.json`, `apps/ui/src-tauri/tauri.conf.json` e il `CHANGELOG.md`.
-2. Crea il tag e fai push: `git tag v1.0.0 && git push origin v1.0.0`.
-3. `release.yml` costruisce i pacchetti, li firma per l'updater e pubblica `latest.json`.
+2. Crea il tag e fai push: `git tag beta-1.0.0-rc.16 && git push origin beta-1.0.0-rc.16` (o `v1.0.0`).
+3. `release.yml` compila il Sunshine di Falco e l'installer Windows, li firma per l'updater, pubblica la release con le note del changelog e poi aggiunge il Mac (`macos.yml`). Se una compilazione fallisce non pubblica nulla. Per una prova senza pubblicare: Actions → Release → *Run workflow*.
 
-### Beta senza CI (come la 1.0.0-rc.2)
+### Dal PC Windows, senza CI
 
-Finché i segreti del workflow non sono impostati, si rilascia da questo PC:
+Attenzione: il tag `beta-…` creato così avvia comunque `release.yml`; annullalo da Actions.
 
 1. `powershell -File scripts/package.ps1 -HubUrl https://falcoapp.pages.dev`
 2. Firma per l'updater (da `apps/ui`, la password si legge dal file, non va scritta a mano):
    `TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$(cat ~/.falco/falco-updater.password.txt)" npx.cmd tauri signer sign -f ~/.falco/falco-updater.key <installer>.exe`
 3. `latest.json` con `version`, `notes` e `platforms.windows-x86_64` = `{ signature: <contenuto del .sig>, url: <link dell'installer nella release> }`.
 4. `gh release create beta-<versione> <installer>.exe <installer>.exe.sig latest.json --latest --title "Falco 1.0 Beta (<versione>)"`.
-   Il tag non inizia con `v`, così non parte `release.yml`. La release deve essere **latest**, non pre-release: l'updater legge `releases/latest/download/latest.json`.
+   La release deve essere **latest**, non pre-release: l'updater legge `releases/latest/download/latest.json`.
 
 Il sito `https://falcoapp.pages.dev/download` porta sempre all'installer dell'ultima release.
 

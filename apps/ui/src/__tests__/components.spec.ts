@@ -46,6 +46,6 @@ describe('DiagnosticRow', () => {
     });
     expect(w.text()).toContain('Tailscale installato');
     expect(w.text()).toContain('Problema');
-    expect(w.text()).toContain('Installa Tailscale');
+    expect(w.text()).toContain('Chiudi e riapri Falco');
   });
 });

@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "falco-core"
-version = "1.0.0-rc.15"
+version = "1.0.0-rc.16"
 dependencies = [
  "anyhow",
  "auto-launch",
@@ -1355,6 +1355,8 @@ dependencies = [
  "mdns-sd",
  "minisign-verify",
  "notify-rust",
+ "objc2",
+ "objc2-app-kit",
  "opener",
  "rusty-xinput",
  "semver",
@@ -1377,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "falco-engines"
-version = "1.0.0-rc.15"
+version = "1.0.0-rc.16"
 dependencies = [
  "data-encoding",
  "serde",
@@ -1390,7 +1392,7 @@ dependencies = [
 
 [[package]]
 name = "falco-net"
-version = "1.0.0-rc.15"
+version = "1.0.0-rc.16"
 dependencies = [
  "falco-proto",
  "if-addrs",
@@ -1406,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "falco-proto"
-version = "1.0.0-rc.15"
+version = "1.0.0-rc.16"
 dependencies = [
  "data-encoding",
  "directories",
@@ -1417,6 +1419,7 @@ dependencies = [
  "serde_json",
  "serde_json_canonicalizer",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "widestring",
@@ -1425,7 +1428,7 @@ dependencies = [
 
 [[package]]
 name = "falco-store"
-version = "1.0.0-rc.15"
+version = "1.0.0-rc.16"
 dependencies = [
  "rusqlite",
  "serde",
@@ -1437,7 +1440,7 @@ dependencies = [
 
 [[package]]
 name = "falco-ui"
-version = "1.0.0-rc.15"
+version = "1.0.0-rc.16"
 dependencies = [
  "falco-proto",
  "serde",

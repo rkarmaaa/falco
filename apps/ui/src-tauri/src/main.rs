@@ -6,7 +6,8 @@ mod embed;
 mod link;
 mod volume;
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use link::CoreLink;
 use serde_json::Value;
@@ -33,10 +34,37 @@ fn initial_section() -> Option<String> {
     arg("--section")
 }
 
-/// Link di invito con cui è stata aperta la finestra (`falco://invite/…`).
+/// Link `falco://` arrivato da macOS prima che la pagina fosse pronta.
+#[derive(Default)]
+struct OpenedLink {
+    page_ready: AtomicBool,
+    link: Mutex<Option<String>>,
+}
+
+/// Link di invito con cui è stata aperta la finestra (`falco://invite/…`): da argomento, o su
+/// macOS dall'evento di sistema.
 #[tauri::command]
-fn initial_link() -> Option<String> {
-    arg("--link")
+fn initial_link(opened: State<'_, OpenedLink>) -> Option<String> {
+    opened.page_ready.store(true, Ordering::Relaxed);
+    opened.link.lock().ok().and_then(|mut l| l.take()).or_else(|| arg("--link"))
+}
+
+/// macOS consegna i link `falco://` all'app con un evento, non come argomento.
+#[cfg(target_os = "macos")]
+fn open_urls(app: &tauri::AppHandle, urls: &[tauri::Url]) {
+    let Some(link) = urls.iter().find(|u| u.scheme() == "falco").map(ToString::to_string) else {
+        return;
+    };
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+    let opened = app.state::<OpenedLink>();
+    if opened.page_ready.load(Ordering::Relaxed) {
+        let _ = app.emit("ui://link", link);
+    } else if let Ok(mut l) = opened.link.lock() {
+        *l = Some(link);
+    }
 }
 
 /// Il core è raggiungibile in questo momento?
@@ -158,7 +186,9 @@ fn pill_action(app: tauri::AppHandle, action: String) -> Result<(), String> {
 }
 
 fn main() {
-    let result = tauri::Builder::default()
+    let app = tauri::Builder::default()
+        // Prima della finestra: un link può arrivare già durante l'avvio
+        .manage(OpenedLink::default())
         // Per primo: una seconda istanza passa i suoi argomenti a questa e si chiude
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if let Some(w) = app.get_webview_window("main") {
@@ -212,9 +242,17 @@ fn main() {
             embed::stream_stats,
             volume::stream_volume
         ])
-        .run(tauri::generate_context!());
-    if let Err(e) = result {
-        eprintln!("falco-ui: {e}");
-        std::process::exit(1);
+        .build(tauri::generate_context!());
+    match app {
+        Ok(app) => app.run(|_app, _event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = &_event {
+                open_urls(_app, urls);
+            }
+        }),
+        Err(e) => {
+            eprintln!("falco-ui: {e}");
+            std::process::exit(1);
+        }
     }
 }

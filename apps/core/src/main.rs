@@ -41,6 +41,8 @@ use crate::core::{Core, TrayCommand, TrayUpdate};
 pub enum UserEvent {
     Menu(tray_icon::menu::MenuEvent),
     Update(TrayUpdate),
+    /// Il runtime è finito: motori fermi, si può uscire con questo codice.
+    Stopped(i32),
 }
 
 pub struct Paths {
@@ -80,6 +82,19 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Installer di Falco per Windows: prepara la rete con i privilegi che ha già
+    if args.get(1).map(String::as_str) == Some("--install-network") {
+        if falco_net::tailscale::Tailscale::detect().installed() {
+            return Ok(());
+        }
+        let dir = std::env::temp_dir().join(format!("falco-net-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let done = rt.block_on(platform::install_tailscale(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        return done;
+    }
+
     // Link falco:// aperto dal sistema (§14)
     let link = args.iter().position(|a| a == "--open-link").and_then(|i| args.get(i + 1).cloned());
     let autostart = args.iter().any(|a| a == "--autostart");
@@ -93,9 +108,23 @@ fn main() -> anyhow::Result<()> {
     falco_engines::process::set_moonlight_home(paths.data.join("moonlight"));
     let config = ConfigFile::load_or_create(&paths.config)
         .with_context(|| format!("config non valida: {}", paths.config.display()))?;
-    let _log_guard = init_logging(&paths, config.config().advanced.log_level);
+    let mut log_guard = init_logging(&paths, config.config().advanced.log_level);
 
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    // Solo icona nella barra dei menu: nel Dock c'è già la finestra (falco-ui)
+    #[cfg(target_os = "macos")]
+    {
+        use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+        event_loop.set_activation_policy(ActivationPolicy::Accessory);
+        // tao la applica solo quando parte il ciclo: finché si caricano database e portachiavi la
+        // seconda icona si vedrebbe per qualche secondo
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+            NSApplication::sharedApplication(mtm)
+                .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        }
+    }
     let proxy = event_loop.create_proxy();
 
     let menu_proxy = proxy.clone();
@@ -114,8 +143,9 @@ fn main() -> anyhow::Result<()> {
         }
     };
     let initial = TrayUpdate::from_config(config.config());
-    // Integrazione di sistema solo nelle build installate, non da `cargo run`
-    if !cfg!(debug_assertions) {
+    // Integrazione di sistema solo nelle build installate, non da `cargo run` né in un'istanza di
+    // prova: dirotterebbe l'avvio automatico e i link del Falco vero
+    if !cfg!(debug_assertions) && std::env::var_os("FALCO_INSTANCE").is_none() {
         if let Err(e) = platform::sync_autostart(config.config().general.start_with_system) {
             tracing::warn!("avvio con il sistema: {e:#}");
         }
@@ -135,15 +165,25 @@ fn main() -> anyhow::Result<()> {
         core.open_link(l);
     }
 
+    let stopped = proxy.clone();
     std::thread::Builder::new().name("falco-runtime".into()).spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(rt) => rt,
             Err(e) => {
                 tracing::error!("runtime non avviato: {e}");
+                let _ = stopped.send_event(UserEvent::Stopped(1));
                 return;
             }
         };
-        rt.block_on(core::run(core, cmd_rx));
+        let code = match rt.block_on(core::run(core, cmd_rx)) {
+            Ok(()) => 0,
+            Err(e) => {
+                tracing::error!("{e:#}");
+                1
+            }
+        };
+        drop(rt);
+        let _ = stopped.send_event(UserEvent::Stopped(code));
     })?;
 
     let mut tray: Option<tray::Tray> = None;
@@ -160,8 +200,13 @@ fn main() -> anyhow::Result<()> {
                     let quit = matches!(cmd, TrayCommand::Quit);
                     let _ = cmd_tx.send(cmd);
                     if quit {
+                        // Si esce a runtime finito (`Stopped`): uscire subito lasciava Sunshine
+                        // acceso. Se qualcosa si blocca, dopo 10 s si esce lo stesso
                         tray.take();
-                        *control_flow = ControlFlow::Exit;
+                        std::thread::spawn(|| {
+                            std::thread::sleep(std::time::Duration::from_secs(10));
+                            std::process::exit(0);
+                        });
                     }
                 }
             }
@@ -169,6 +214,11 @@ fn main() -> anyhow::Result<()> {
                 if let Some(t) = tray.as_mut() {
                     t.apply(&u);
                 }
+            }
+            Event::UserEvent(UserEvent::Stopped(code)) => {
+                // Il loop chiude il processo senza distruttori: il log si svuota qui
+                drop(log_guard.take());
+                *control_flow = ControlFlow::ExitWithCode(code);
             }
             _ => {}
         }

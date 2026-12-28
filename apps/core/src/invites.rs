@@ -110,7 +110,7 @@ pub async fn create(core: &Shared, p: CreateParams) -> anyhow::Result<Created> {
         },
         ts: InviteTailscale {
             invite_url: invite_url.clone(),
-            node: net_host_name(),
+            node: crate::platform::device_name(),
             ip,
             port: (port != DEFAULT_PRESENCE_PORT).then_some(port),
         },
@@ -120,10 +120,6 @@ pub async fn create(core: &Shared, p: CreateParams) -> anyhow::Result<Created> {
     };
     let link = invite::encode(payload, &me.identity)?;
     Ok(Created { link, expires_at: exp, tailscale_shared: !invite_url.is_empty() })
-}
-
-fn net_host_name() -> String {
-    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "falco".into()).to_lowercase()
 }
 
 pub fn role_name(r: Role) -> String {

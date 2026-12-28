@@ -12,6 +12,11 @@ use crate::{NetError, NetStatus, NetworkProvider, Peer, PeerPath, TailscaleState
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Servizio di rete di Falco su macOS: `tailscaled` open source con la CLI nello stesso file,
+/// installato una volta come LaunchDaemon (ADR 0020). Niente app, icona o estensione di sistema.
+pub const FALCO_DAEMON: &str = "/Library/Application Support/Falco/net/falco-net";
+pub const FALCO_DAEMON_SOCKET: &str = "/var/run/falco-net.socket";
+
 /// Cerca la CLI: `FALCO_TAILSCALE_BIN` (test), PATH, poi i percorsi d'installazione.
 pub fn locate_cli() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("FALCO_TAILSCALE_BIN") {
@@ -27,9 +32,23 @@ pub fn locate_cli() -> Option<PathBuf> {
             "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
             "/usr/local/bin/tailscale",
             "/opt/homebrew/bin/tailscale",
+            // Per ultimo: un Tailscale scelto dall'utente ha la precedenza
+            FALCO_DAEMON,
         ]
     };
     candidates.iter().map(PathBuf::from).find(|p| p.exists())
+}
+
+/// Comando della CLI, senza finestra di console su Windows. Quella di Falco sta dentro il servizio
+/// e parla sul socket di quello, non su quello di un Tailscale installato a parte.
+pub(crate) fn cli_command(bin: &std::path::Path) -> Command {
+    let mut cmd = Command::new(bin);
+    if bin == std::path::Path::new(FALCO_DAEMON) {
+        cmd.env("TS_BE_CLI", "1").arg(format!("--socket={FALCO_DAEMON_SOCKET}"));
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd
 }
 
 #[derive(Debug, Clone)]
@@ -50,13 +69,16 @@ impl Tailscale {
         self.bin.is_some()
     }
 
+    /// Usa il servizio di rete di Falco (macOS), non un Tailscale dell'utente?
+    pub fn is_falco_daemon(&self) -> bool {
+        self.bin.as_deref() == Some(std::path::Path::new(FALCO_DAEMON))
+    }
+
     /// Esegue la CLI con timeout, senza finestra di console su Windows.
     pub async fn run(&self, args: &[&str]) -> Result<Vec<u8>, NetError> {
         let bin = self.bin.as_ref().ok_or(NetError::TailscaleMissing)?;
-        let mut cmd = Command::new(bin);
+        let mut cmd = cli_command(bin);
         cmd.args(args).kill_on_drop(true);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         let out = tokio::time::timeout(CLI_TIMEOUT, cmd.output())
             .await
             .map_err(|_| NetError::Timeout)??;

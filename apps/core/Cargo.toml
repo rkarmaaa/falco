@@ -41,6 +41,11 @@ keyring.workspace = true
 sysinfo.workspace = true
 display-info = "0.5"
 
+# Già usata da tao e tray-icon: qui solo per togliere subito l'icona dal Dock
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication"] }
+objc2 = "0.6"
+
 [dev-dependencies]
 tempfile.workspace = true
 

@@ -22,6 +22,10 @@ tokio = { workspace = true, optional = true, features = ["io-util"] }
 [target.'cfg(windows)'.dependencies]
 widestring = { version = "1", optional = true }
 
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "net"] }
+
 [features]
 # Trasporto IPC locale (named pipe / socket Unix), usato da core e UI
 transport = ["dep:interprocess", "dep:tokio", "dep:widestring"]

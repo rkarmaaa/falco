@@ -22,3 +22,5 @@ Una decisione per file, numerate. Per un nuovo ADR copia [0000-modello.md](0000-
 | [0016](0016-audio-solo-a-schermo.md) | Audio condiviso: solo ciò che è a schermo | accettato |
 | [0017](0017-falco-hub.md) | Falco Hub: codici amico, richieste, link di stream, rete senza account | accettato |
 | [0018](0018-nodo-tailscale-cambiato.md) | Amico con un nodo Tailscale nuovo | accettato |
+| [0019](0019-controller-xbox-360.md) | Controller degli ospiti sempre come Xbox 360 | accettato, da verificare |
+| [0020](0020-rete-in-background.md) | Rete installata da sola, in background | accettato, da verificare |

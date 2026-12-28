@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::Child;
 use std::sync::Arc;
 
+use anyhow::Context;
 use falco_net::NetworkProvider;
 use falco_net::tailscale::Tailscale;
 use falco_proto::Status;
@@ -104,10 +105,14 @@ pub struct Core {
     pub approvals: std::collections::HashMap<String, tokio::sync::oneshot::Sender<bool>>,
     /// Ospiti collegati alla sessione che ospito.
     pub guests: std::collections::HashMap<String, crate::access::ActiveGuest>,
+    /// Espulsi: anche chi entra da solo deve farsi riaccettare.
+    pub kicked: std::collections::HashSet<String>,
     /// Richieste «bussa» in attesa di risposta.
     pub knocks: std::collections::HashMap<String, tokio::sync::oneshot::Sender<bool>>,
     /// Sessione da ospite in corso: ID dell'amico che ospita.
     pub joined: Option<String>,
+    /// «Esco» ancora in viaggio verso l'host appena lasciato.
+    pub leaving: Option<tokio::task::JoinHandle<()>>,
     /// «Disponibile» scelto dall'utente (non un avvio temporaneo per il pairing).
     pub user_available: bool,
     /// Input da riapplicare in Sunshine appena non ci sono ospiti.
@@ -182,8 +187,10 @@ impl Core {
             poke: Arc::new(tokio::sync::Notify::new()),
             approvals: std::collections::HashMap::new(),
             guests: std::collections::HashMap::new(),
+            kicked: std::collections::HashSet::new(),
             knocks: std::collections::HashMap::new(),
             joined: None,
+            leaving: None,
             user_available: false,
             inputs_pending: false,
             input_monitor: None,
@@ -322,8 +329,13 @@ impl Core {
         }
     }
 
-    /// Chiude la UI (uscita dal tray, riavvio per aggiornamento).
-    pub fn close_ui(&mut self) {
+    /// Chiude la UI (uscita dal tray, riavvio per aggiornamento). Su macOS è quasi sempre lei ad
+    /// aver avviato il core: non è un nostro processo figlio e va avvisata.
+    async fn close_ui(&mut self) {
+        self.emit(events::APP_QUIT, serde_json::Value::Null);
+        if self.ui_clients > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
         if let Some(mut ui) = self.ui.take() {
             let _ = ui.kill();
         }
@@ -372,7 +384,7 @@ impl Core {
     }
 
     pub async fn shutdown(&mut self) {
-        self.close_ui();
+        self.close_ui().await;
         self.host.stop().await;
     }
 }
@@ -383,6 +395,8 @@ pub async fn set_available(shared: Shared, available: bool) {
     c.host_available = available;
     if !available {
         c.host.stop().await;
+        c.guests.clear();
+        crate::access::emit_guests(&mut c);
         c.publish_host();
         return;
     }
@@ -410,11 +424,15 @@ pub async fn set_available(shared: Shared, available: bool) {
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
+    if ready {
+        // Amici rimossi mentre non si condivideva: via prima di accettare qualcuno
+        crate::access::revoke_pending(&shared).await;
+    }
     let mut c = shared.lock().await;
     if c.host_available {
         let alive = c.host.alive();
         c.guests.clear();
-        c.input_monitor = None;
+        crate::access::emit_guests(&mut c);
         if !(ready && alive) {
             // Processo fermato: il prossimo «Condividi» riparte da capo invece di restare appeso
             let why = c.host.failure_reason();
@@ -509,6 +527,7 @@ async fn host_watchdog(shared: Shared) {
             c.host.stop().await;
             c.host_available = false;
             c.guests.clear();
+            crate::access::emit_guests(&mut c);
             c.record_error("host.watchdog", &msg, None);
             c.host.state = crate::host::HostState::Error(msg);
             c.publish_host();
@@ -543,12 +562,17 @@ pub async fn ensure_host_ready(shared: &Shared) -> Result<(), String> {
     }
 }
 
-/// Corpo del runtime: server IPC e comandi dal tray.
-pub async fn run(core: Core, mut tray_rx: mpsc::UnboundedReceiver<TrayCommand>) {
+/// Corpo del runtime: server IPC e comandi dal tray. Errore se l'IPC non si apre: senza, la
+/// finestra non può collegarsi e un core acceso ma muto sarebbe peggio di uno chiuso.
+pub async fn run(
+    core: Core,
+    mut tray_rx: mpsc::UnboundedReceiver<TrayCommand>,
+) -> anyhow::Result<()> {
+    let listener = falco_proto::transport::listen().context("IPC non disponibile")?;
     let shared: Shared = Arc::new(Mutex::new(core));
     shared.lock().await.refresh_tray();
 
-    let server = tokio::spawn(crate::ipc::serve(shared.clone()));
+    let server = tokio::spawn(crate::ipc::serve(shared.clone(), listener));
     let presence_server = tokio::spawn(crate::fpp_server::run(shared.clone()));
     let presence_client = tokio::spawn(crate::social::run(shared.clone()));
     let access = tokio::spawn(crate::access::run(shared.clone()));
@@ -623,4 +647,5 @@ pub async fn run(core: Core, mut tray_rx: mpsc::UnboundedReceiver<TrayCommand>) 
     updates.abort();
     hub.abort();
     watchdog.abort();
+    Ok(())
 }

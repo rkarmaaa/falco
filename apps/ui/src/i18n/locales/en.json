@@ -187,7 +187,7 @@
       "lastSession": "Latency of your last game"
     },
     "action": {
-      "installTailscale": "Install Tailscale from the official site, then reopen Falco.",
+      "installTailscale": "Quit and reopen Falco: it sets up the network by itself, you just confirm the system prompt.",
       "loginTailscale": "Sign in to Tailscale with Google, Microsoft or GitHub.",
       "startTailscale": "Open Tailscale and press “Connect”.",
       "disableExitNode": "Turn off the exit node while playing: it adds latency.",
@@ -214,7 +214,7 @@
   "core": {
     "offlineTitle": "I can't reach Falco.",
     "offlineWhy": "The background service seems to be closed.",
-    "offlineFix": "Reopen it from the Start menu or Launchpad: this window reconnects on its own."
+    "offlineFix": "Falco is trying to restart it. If this message stays, quit and reopen Falco."
   },
   "errors": {
     "notImplemented": "This feature arrives with milestone {milestone}.",
@@ -384,7 +384,7 @@
       "running": "Network ready.",
       "needsLogin": "Falco will connect the network by itself, no account needed.",
       "stopped": "The network is off: Falco turns it on when needed.",
-      "missing": "Falco installs the secure network (Tailscale) for you: confirm the system prompt, no account to create."
+      "missing": "Falco sets up the secure network by itself, in the background: confirm the system prompt, no extra app or account."
     },
     "preparingNetwork": "Setting up the network… confirm the system prompt",
     "creating": "Creating profile…",

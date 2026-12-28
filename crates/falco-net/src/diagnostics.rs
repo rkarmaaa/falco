@@ -128,6 +128,7 @@ async fn run(cmd: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+#[cfg(windows)]
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Adapter {
@@ -196,10 +197,8 @@ pub async fn watch_ipn(ts: &Tailscale, mut on_change: impl FnMut()) {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let Some(bin) = crate::tailscale::locate_cli() else { return };
     let _ = ts;
-    let mut cmd = Command::new(bin);
+    let mut cmd = crate::tailscale::cli_command(&bin);
     cmd.args(["debug", "watch-ipn"]).stdout(std::process::Stdio::piped()).kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
     let Ok(mut child) = cmd.spawn() else { return };
     let Some(out) = child.stdout.take() else { return };
     let mut lines = BufReader::new(out).lines();

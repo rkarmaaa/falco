@@ -95,6 +95,9 @@ Fatto in anticipo, utile alle milestone successive:
 - [x] Verificato in loopback su Windows 11 4K/150% (`scripts/e2e-embed.mjs`)
 - [ ] **Marco**: prova con un amico vero (due PC) di stream incorporato, input che si illuminano, «Applica ora»
 - [ ] Permessi di input per singolo ospite dentro Sunshine (fork): oggi i dispositivi accesi sono l'unione dei permessi
+- [ ] **Marco**: rete in background (ADR 0020): installazione su un PC Windows senza Tailscale, poi uno stream (installazione su Mac M1 già verificata)
+- [ ] **Marco**: compilare Sunshine con la patch 0003 e togliere il controller a un ospite mentre lo usa
+- [ ] **Marco**: DualSense via cavo dall'ospite, con host Windows aggiornato (ADR 0019)
 - [ ] macOS: incorporare lo stream e rilevare gli input (oggi finestra separata, icone spente)
 
 ## M8 · Audio solo a schermo (ADR 0016)
@@ -103,7 +106,7 @@ Fatto in anticipo, utile alle milestone successive:
 - [x] Impostazione «Audio condiviso» (solo ciò che è a schermo / tutto il PC), default a schermo
 - [x] `scripts/build-sunshine.sh` e Sunshine di Falco nel pacchetto
 - [ ] **Marco**: prova con un amico su Discord: non deve sentire né Discord né la propria voce
-- [ ] Build del Sunshine di Falco in CI (`release.yml` usa ancora quello ufficiale)
+- [x] Build del Sunshine di Falco in CI (`release.yml`)
 - [ ] Repository del fork `falco-sunshine` (account di Marco), poi patch come submodule
 
 ## Decisioni da prendere (Marco)

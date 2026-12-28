@@ -61,7 +61,10 @@ impl Srv {
         }
         let ts = self.core.lock().await.net.clone();
         let node = ts.whois(ip).await.ok().flatten();
-        self.whois.lock().await.insert(ip, (Instant::now(), node.clone()));
+        // Una risposta mancata non si ricorda: Tailscale lento una volta rifiutava l'amico per 5 min
+        if node.is_some() {
+            self.whois.lock().await.insert(ip, (Instant::now(), node.clone()));
+        }
         node
     }
 
@@ -168,10 +171,16 @@ async fn presence(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if let Err((code, msg)) = s.auth(peer, &method, &uri, &headers, b"", true).await {
-        return err(code, &msg);
-    }
-    let p = social::my_presence(&*s.core.lock().await);
+    let id = match s.auth(peer, &method, &uri, &headers, b"", true).await {
+        Ok(id) => id.to_string(),
+        Err((code, msg)) => return err(code, &msg),
+    };
+    let p = {
+        let c = s.core.lock().await;
+        // Solo a chi chiede e solo su di lui: agli altri amici non si dice da chi si gioca
+        let here = c.joined.as_deref() == Some(id.as_str());
+        fpp::Presence { in_your_session: Some(here), ..social::my_presence(&c) }
+    };
     let body = serde_json::to_vec(&p).unwrap_or_default();
     let etag =
         format!("\"{}\"", &data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&body))[..16]);
@@ -198,15 +207,12 @@ async fn friend_remove(
     let key = id.to_string();
     let mut c = s.core.lock().await;
     // Anche il pairing del suo Moonlight smette di valere
-    let client = c.db.permissions(&key).ok().flatten().and_then(|p| p.2);
-    let api = c.host.api();
+    crate::access::mark_revoked(&mut c, &key);
     let _ = c.db.remove_friend(&key);
     c.live_remove(&key);
     social::emit_friends(&c);
     drop(c);
-    if let (Some(uuid), Some(api)) = (client, api) {
-        let _ = tokio::task::spawn_blocking(move || api.unpair(&uuid)).await;
-    }
+    crate::access::revoke_pending(&s.core).await;
     StatusCode::NO_CONTENT.into_response()
 }
 

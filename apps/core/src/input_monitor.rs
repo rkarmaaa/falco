@@ -4,6 +4,8 @@
 //! marcati come «iniettati», l'input fisico dell'host no. I controller degli ospiti sono
 //! virtuali (ViGEm): contano solo quelli comparsi dopo l'avvio del monitor.
 //! Il monitor gira solo mentre ci sono ospiti collegati (ADR 0015).
+// Fuori da Windows il monitor non fa ancora nulla: parte del codice non serve
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

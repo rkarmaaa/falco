@@ -1,22 +1,16 @@
 //! Server JSON-RPC 2.0 per la UI. Una riga per messaggio; eventi in broadcast.
 
 use falco_proto::ipc::{Incoming, Request, Response, RpcError, codes, events, methods, to_line};
-use falco_proto::transport::{self, RecvHalf, SendHalf};
+use falco_proto::transport::{self, Listener, RecvHalf, SendHalf};
 use interprocess::local_socket::traits::tokio::Listener as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
 
 use crate::core::Shared;
 
-pub async fn serve(core: Shared) {
-    let listener = match transport::listen() {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!("IPC non disponibile: {e}");
-            return;
-        }
-    };
+pub async fn serve(core: Shared, listener: Listener) {
     loop {
         match listener.accept().await {
             Ok(stream) => {
@@ -39,17 +33,24 @@ pub async fn serve(core: Shared) {
     }
 }
 
+/// Ogni richiesta gira per conto suo: «Entra» può aspettare l'host per minuti e intanto la stessa
+/// finestra deve ricevere gli eventi e fare altre chiamate.
 async fn connection(core: Shared, rx: RecvHalf, mut tx: SendHalf) -> std::io::Result<()> {
     let mut lines = BufReader::new(rx).lines();
     let mut events = core.lock().await.subscribe();
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Response>();
     loop {
         tokio::select! {
             line = lines.next_line() => {
                 let Some(line) = line? else { return Ok(()) };
-                if let Some(resp) = handle_line(&core, &line).await {
-                    tx.write_all(&to_line(&resp)?).await?;
-                }
+                let (core, done) = (core.clone(), done_tx.clone());
+                tokio::spawn(async move {
+                    if let Some(resp) = handle_line(&core, &line).await {
+                        let _ = done.send(resp);
+                    }
+                });
             }
+            Some(resp) = done_rx.recv() => tx.write_all(&to_line(&resp)?).await?,
             ev = events.recv() => {
                 if let Ok(n) = ev {
                     tx.write_all(&to_line(&n)?).await?;
@@ -252,6 +253,15 @@ struct KnockDecision {
 /// «Entra» da un amico: bussa, poi avvia lo stream (usato da UI e tray). Moonlight si collega allo
 /// stesso IP che ha risposto alla presenza, sulla porta di Sunshine che l'amico ha annunciato.
 pub async fn join_friend(core: &Shared, id: &str, app: &str) -> Result<(), RpcError> {
+    if core.lock().await.streaming {
+        return Err(RpcError::new(codes::SESSION_FAILED, "c'è già una sessione attiva"));
+    }
+    // Rientro (cambio di qualità): l'«esco» di prima deve arrivare all'host prima di bussare di
+    // nuovo, altrimenti toglierebbe la sessione appena accettata
+    let leaving = core.lock().await.leaving.take();
+    if let Some(leaving) = leaving {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(4), leaving).await;
+    }
     let addr = friend_address(core, id).await?;
     let permissions = knock_friend(core, &addr).await?;
     let (port, name) = {
@@ -269,7 +279,10 @@ pub async fn join_friend(core: &Shared, id: &str, app: &str) -> Result<(), RpcEr
     let started = crate::guest::join(core.clone(), address, app.to_owned(), info).await;
     if started.is_err() {
         // Moonlight non è partito: nessuna sessione da chiudere più tardi
-        core.lock().await.joined = None;
+        let mut c = core.lock().await;
+        if !c.streaming {
+            c.joined = None;
+        }
     }
     started.map_err(anyhow_err(codes::SESSION_FAILED))
 }
@@ -348,6 +361,12 @@ async fn dispatch(core: &Shared, req: Request) -> Result<Value, RpcError> {
             core.lock().await.user_available = p.available;
             tokio::spawn(crate::core::set_available(core.clone(), p.available));
             return Ok(json!({ "available": p.available }));
+        }
+        methods::STATE_SNAPSHOT => {
+            // Tailscale può metterci secondi a rispondere: mai con il core bloccato
+            let ts = core.lock().await.net.clone();
+            let net = crate::core::Core::net_status(ts).await;
+            return serde_json::to_value(core.lock().await.snapshot(&net)).map_err(internal);
         }
         methods::HOST_PAIRINGS => {
             return serde_json::to_value(sunshine(core, |a| a.pending_pairings()).await?)
@@ -546,12 +565,7 @@ async fn dispatch(core: &Shared, req: Request) -> Result<Value, RpcError> {
             return Ok(Value::Null);
         }
         methods::TAILSCALE_INSTALL => {
-            let dir = core.lock().await.data_dir.join("downloads");
-            std::fs::create_dir_all(&dir).map_err(internal)?;
-            crate::platform::install_tailscale(&dir).await.map_err(anyhow_err(codes::INTERNAL))?;
-            let mut c = core.lock().await;
-            c.net = falco_net::tailscale::Tailscale::detect();
-            c.emit(events::PRESENCE_CHANGED, json!({ "self": { "tailscale": true } }));
+            crate::hub::install_network(core).await.map_err(anyhow_err(codes::INTERNAL))?;
             return Ok(Value::Null);
         }
         methods::HUB_INFO => return Ok(crate::hub::info(core).await),
@@ -714,10 +728,6 @@ async fn dispatch(core: &Shared, req: Request) -> Result<Value, RpcError> {
                 let _ = tx.send(p.accept);
             }
             Ok(Value::Null)
-        }
-        methods::STATE_SNAPSHOT => {
-            let net = crate::core::Core::net_status(c.net.clone()).await;
-            serde_json::to_value(c.snapshot(&net)).map_err(internal)
         }
         methods::CONFIG_SCHEMA => {
             serde_json::to_value(falco_store::schema::fields()).map_err(internal)

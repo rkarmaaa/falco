@@ -9,6 +9,12 @@ on:
       tag:
         description: "Release a cui aggiungere il Mac (es. beta-1.0.0-rc.9)"
         required: true
+  # Chiamato da release.yml dopo la pubblicazione di Windows
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
 
 permissions:
   contents: write
@@ -60,13 +66,21 @@ jobs:
           # La cartella dei motori di Windows non esiste qui: vuota, per la configurazione comune
           mkdir -p target/release/engines
 
+      # Servizio di rete (ADR 0020): tailscaled open source, universale
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: Servizio di rete
+        run: scripts/build-falco-net.sh
+
       - name: Interfaccia e pacchetto
         working-directory: apps/ui
         run: |
           npm ci
           npx tauri build --target universal-apple-darwin --bundles app,dmg \
             --config src-tauri/tauri.bundle.json \
-            --config '{"bundle":{"macOS":{"signingIdentity":"-","files":{"Helpers/Moonlight.app":"../../../target/macos-helpers/Moonlight.app"}}}}'
+            --config '{"bundle":{"macOS":{"signingIdentity":"-","files":{"Helpers/Moonlight.app":"../../../target/macos-helpers/Moonlight.app","Helpers/falco-net":"../../../target/macos-helpers/falco-net","Resources/falco-net-LICENSE.txt":"../../../target/macos-helpers/falco-net-LICENSE.txt"}}}}'
 
       - name: Pubblicazione nella release
         run: |

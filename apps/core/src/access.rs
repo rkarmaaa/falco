@@ -19,6 +19,12 @@ pub struct ActiveGuest {
     pub friend_id: String,
     pub name: String,
     pub since: i64,
+    /// Ha risposto almeno una volta ai controlli di questa sessione.
+    #[serde(skip)]
+    pub reached: bool,
+    /// Controlli di fila in cui non risultava più collegato.
+    #[serde(skip)]
+    pub misses: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -174,7 +180,14 @@ pub async fn sync_inputs(shared: &Shared) {
 /// Il client Sunshine di un amico deve essere abilitato adesso?
 fn should_enable(c: &Core, friend_id: &str, p: &Permissions) -> bool {
     let (day, minute) = local_time();
-    p.view && p.allowed_at(day, minute) && (p.auto_join || c.guests.contains_key(friend_id))
+    p.view
+        && p.allowed_at(day, minute)
+        && (enters_freely(c, friend_id, p) || c.guests.contains_key(friend_id))
+}
+
+/// Entra senza chiedere? Chi è stato espulso deve farsi riaccettare.
+fn enters_freely(c: &Core, friend_id: &str, p: &Permissions) -> bool {
+    p.auto_join && !c.kicked.contains(friend_id)
 }
 
 /// Allinea Sunshine ai permessi: abilita o blocca ogni client associato.
@@ -190,6 +203,7 @@ struct Plan {
 }
 
 pub async fn apply_all(shared: &Shared) {
+    revoke_pending(shared).await;
     let (api, plan) = {
         let c = shared.lock().await;
         let Some(api) = c.host.api() else { return };
@@ -309,12 +323,16 @@ pub async fn knock(shared: &Shared, friend_id: &str) -> KnockAnswer {
     if !hosting_ready(shared).await {
         return declined("not-hosting");
     }
-    let (perms, name, full, timeout) = {
+    let (perms, name, full, timeout, free) = {
         let c = shared.lock().await;
         let Some(p) = effective(&c, friend_id) else { return declined("unknown") };
         let name = c.db.friend(friend_id).ok().flatten().map(|f| f.name).unwrap_or_default();
         let cfg = c.config.config();
-        (p, name, c.guests.len() >= usize::from(cfg.host.max_guests), cfg.host.knock_timeout_s)
+        // Chi risulta già dentro (rientro dopo un cambio di qualità o un crash) ha il suo posto
+        let full =
+            !c.guests.contains_key(friend_id) && c.guests.len() >= usize::from(cfg.host.max_guests);
+        let free = enters_freely(&c, friend_id, &p);
+        (p, name, full, cfg.host.knock_timeout_s, free)
     };
     if !perms.view {
         return declined("no-access");
@@ -326,7 +344,7 @@ pub async fn knock(shared: &Shared, friend_id: &str) -> KnockAnswer {
     if full {
         return declined("full");
     }
-    if !perms.auto_join {
+    if !free {
         let (tx, rx) = oneshot::channel();
         {
             let mut c = shared.lock().await;
@@ -349,8 +367,15 @@ pub async fn knock(shared: &Shared, friend_id: &str) -> KnockAnswer {
         let mut c = shared.lock().await;
         c.guests.insert(
             friend_id.to_owned(),
-            ActiveGuest { friend_id: friend_id.to_owned(), name, since: now() },
+            ActiveGuest {
+                friend_id: friend_id.to_owned(),
+                name,
+                since: now(),
+                reached: false,
+                misses: 0,
+            },
         );
+        c.kicked.remove(friend_id);
         emit_guests(&mut c);
     }
     apply_all(shared).await;
@@ -371,21 +396,188 @@ pub async fn leave(shared: &Shared, friend_id: &str) {
     }
 }
 
-/// «Espelli»: blocco immediato in Sunshine e fine della sua sessione.
+/// «Espelli»: chiude in Sunshine la sessione di quell'ospite e solo la sua. Per rientrare deve
+/// bussare e farsi accettare, anche se di solito entra da solo.
 pub async fn kick(shared: &Shared, friend_id: &str) {
-    let (api, uuid) = {
+    let (api, name, owners) = {
         let mut c = shared.lock().await;
         c.guests.remove(friend_id);
+        c.kicked.insert(friend_id.to_owned());
         emit_guests(&mut c);
-        (c.host.api(), c.db.permissions(friend_id).ok().flatten().and_then(|p| p.2))
+        let name = c.db.friend(friend_id).ok().flatten().map(|f| f.name);
+        (c.host.api(), name, owners(&c))
     };
-    if let (Some(api), Some(uuid)) = (api, uuid) {
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = api.set_enabled(&uuid, false);
-            // Con un solo ospite chiudere l'app chiude anche la sua sessione
-            api.close_app()
+    // Ogni suo client noto viene spento: Sunshine chiude la sessione di chi spegne
+    apply_all(shared).await;
+    // Client con il suo nome che non si sa di chi siano (due amici con lo stesso nome): via
+    let (Some(api), Some(name)) = (api, name) else { return };
+    let _ = tokio::task::spawn_blocking(move || {
+        let current = api.clients().unwrap_or_default();
+        if owners.iter().filter(|o| o.name == name).count() > 1 {
+            for uuid in to_revoke(&Revoked { name, uuid: None }, &owners, &current) {
+                revoke_client(&api, &uuid);
+            }
+        }
+    })
+    .await;
+}
+
+/// Amico rimosso o bloccato di cui revocare le associazioni in Sunshine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Revoked {
+    name: String,
+    uuid: Option<String>,
+}
+
+/// Revoche ancora da fare: Sunshine risponde solo mentre si condivide, quindi restano salvate.
+const REVOKED_KEY: &str = "revoked-clients";
+
+fn pending_revocations(c: &Core) -> Vec<Revoked> {
+    let saved = c.db.meta(REVOKED_KEY).ok().flatten();
+    saved.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
+}
+
+fn save_revocations(c: &Core, list: &[Revoked]) {
+    let json = serde_json::to_string(list).unwrap_or_else(|_| "[]".into());
+    if let Err(e) = c.db.set_meta(REVOKED_KEY, &json) {
+        tracing::error!("revoca non salvata: {e}");
+    }
+}
+
+/// Segna da revocare tutte le associazioni di un amico e lo toglie dagli ospiti. Da chiamare
+/// prima di cancellarlo dal database, poi [`revoke_pending`].
+pub fn mark_revoked(c: &mut Core, friend_id: &str) {
+    if c.guests.remove(friend_id).is_some() {
+        emit_guests(c);
+    }
+    c.kicked.remove(friend_id);
+    let Some(f) = c.db.friend(friend_id).ok().flatten() else { return };
+    let uuid = c.db.permissions(friend_id).ok().flatten().and_then(|p| p.2);
+    let mut list = pending_revocations(c);
+    list.push(Revoked { name: f.name, uuid });
+    save_revocations(c, &list);
+}
+
+/// Toglie da Sunshine le associazioni in attesa di revoca. Se non risponde si riprova più tardi.
+pub async fn revoke_pending(shared: &Shared) {
+    let (api, list, owners) = {
+        let c = shared.lock().await;
+        // Anche durante l'avvio: le revoche vanno fatte prima di accettare qualcuno
+        (c.host.api_any(), pending_revocations(&c), owners(&c))
+    };
+    let Some(api) = api else { return };
+    if list.is_empty() {
+        return;
+    }
+    let done = tokio::task::spawn_blocking(move || {
+        let Ok(current) = api.clients() else { return Vec::new() };
+        let mut done = Vec::new();
+        for r in list {
+            // Tutti, anche se uno fallisce
+            let failed = to_revoke(&r, &owners, &current)
+                .iter()
+                .filter(|uuid| !revoke_client(&api, uuid))
+                .count();
+            if failed == 0 {
+                done.push(r);
+            }
+        }
+        done
+    })
+    .await
+    .unwrap_or_default();
+    let c = shared.lock().await;
+    let left: Vec<Revoked> =
+        pending_revocations(&c).into_iter().filter(|r| !done.contains(r)).collect();
+    save_revocations(&c, &left);
+}
+
+/// Spegne e poi dissocia: togliere l'associazione da sola lascia viva una sessione in corso.
+fn revoke_client(api: &falco_engines::sunshine_api::SunshineApi, uuid: &str) -> bool {
+    let _ = api.set_enabled(uuid, false);
+    let removed = api.unpair(uuid);
+    if let Err(e) = &removed {
+        tracing::warn!("associazione {uuid} non revocata: {e}");
+    }
+    removed.is_ok()
+}
+
+fn owners(c: &Core) -> Vec<Owner> {
+    let uuid = |id: &str| c.db.permissions(id).ok().flatten().and_then(|p| p.2);
+    c.db.friends()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| Owner { uuid: uuid(&f.id), name: f.name })
+        .collect()
+}
+
+/// Client da togliere per un amico: il suo e tutti quelli con il suo nome, tranne quelli che
+/// risultano di un altro amico. Nel dubbio (omonimi) si revoca: chi resta si riassocia.
+fn to_revoke(
+    r: &Revoked,
+    owners: &[Owner],
+    current: &[falco_engines::sunshine_api::PairedClient],
+) -> Vec<String> {
+    current
+        .iter()
+        .filter(|c| {
+            let is = |u: &Option<String>| u.as_deref() == Some(c.uuid.as_str());
+            !owners.iter().any(|o| is(&o.uuid)) && (is(&r.uuid) || c.name == r.name)
         })
-        .await;
+        .map(|c| c.uuid.clone())
+        .collect()
+}
+
+/// Controlli di fila andati male prima di liberare il posto di un ospite.
+const GUEST_MISSES: u8 = 3;
+/// Un ospite appena entrato sta ancora avviando Moonlight.
+const GUEST_GRACE_S: i64 = 90;
+
+/// Esito del controllo su un ospite: `None` = non risponde.
+type GuestCheck = Option<falco_proto::fpp::Presence>;
+
+/// Aggiorna i controlli mancati di un ospite; vero se il suo posto va liberato.
+///
+/// Chi risponde dice se è ancora nella nostra sessione (le versioni vecchie non lo dicono: si
+/// tiene). Il silenzio conta solo se prima rispondeva: alcune reti lasciano passare l'ospite
+/// verso l'host ma non il contrario.
+fn guest_gone(g: &mut ActiveGuest, check: &GuestCheck) -> bool {
+    let missing = match check {
+        Some(p) => {
+            g.reached = true;
+            p.in_your_session == Some(false)
+        }
+        None => g.reached,
+    };
+    g.misses = if missing { g.misses.saturating_add(1) } else { 0 };
+    g.misses >= GUEST_MISSES
+}
+
+/// PC spento, Falco chiuso di colpo, rete caduta: nessuno manda «esco» e il posto resterebbe
+/// occupato fino alla fine della condivisione.
+async fn drop_lost_guests(shared: &Shared) {
+    let ids: Vec<(String, i64)> = {
+        let c = shared.lock().await;
+        c.guests
+            .values()
+            .filter(|g| now() - g.since >= GUEST_GRACE_S)
+            .map(|g| (g.friend_id.clone(), g.since))
+            .collect()
+    };
+    for (id, since) in ids {
+        let check = crate::social::ask_presence(shared, &id).await;
+        let gone = {
+            let mut c = shared.lock().await;
+            // Rientrato nel frattempo: è un'altra sessione
+            c.guests
+                .get_mut(&id)
+                .filter(|g| g.since == since)
+                .is_some_and(|g| guest_gone(g, &check))
+        };
+        if gone {
+            tracing::warn!("ospite {id} sparito senza uscire: posto liberato");
+            leave(shared, &id).await;
+        }
     }
 }
 
@@ -406,13 +598,14 @@ pub fn emit_guests(c: &mut Core) {
 pub async fn run(shared: Shared) {
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
+        drop_lost_guests(&shared).await;
         apply_all(&shared).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Owner, clients_of};
+    use super::{ActiveGuest, GUEST_MISSES, Owner, Revoked, clients_of, guest_gone, to_revoke};
     use falco_engines::sunshine_api::PairedClient;
 
     fn sc(uuid: &str, name: &str) -> PairedClient {
@@ -443,6 +636,50 @@ mod tests {
         // Uuid salvato da un altro amico (rinominato come lui): mai preso per nome
         let got = clients_of(&[owner("Luca", None), owner("Gio", Some("A"))], &current);
         assert_eq!(got, vec![vec!["B".to_string(), "C".into()], vec!["A".into()]]);
+    }
+
+    #[test]
+    fn removing_a_friend_revokes_every_client_but_nobody_elses() {
+        let current = [sc("OLD", "Marco"), sc("NEW", "Marco"), sc("G1", "Gio"), sc("X", "PC sala")];
+        let marco = Revoked { name: "Marco".into(), uuid: Some("OLD".into()) };
+        assert_eq!(to_revoke(&marco, &[owner("Gio", Some("G1"))], &current), ["OLD", "NEW"]);
+        // Un altro Marco resta amico: il suo client salvato non si tocca
+        let left = [owner("Marco", Some("NEW"))];
+        assert_eq!(to_revoke(&marco, &left, &current), ["OLD"]);
+    }
+
+    #[test]
+    fn lost_guests_free_their_place() {
+        let guest = || ActiveGuest {
+            friend_id: "a".into(),
+            name: "A".into(),
+            since: 0,
+            reached: false,
+            misses: 0,
+        };
+        let says = |x: Option<bool>| {
+            Some(falco_proto::fpp::Presence {
+                status: None,
+                can_join: false,
+                hosting: None,
+                profile_updated_at: 0,
+                sunshine_port: 47989,
+                in_your_session: x,
+            })
+        };
+        // Mai raggiunto (rete a senso unico) o versione vecchia: resta
+        let mut g = guest();
+        assert!((0..10).all(|_| !guest_gone(&mut g, &None)));
+        assert!((0..10).all(|_| !guest_gone(&mut g, &says(None))));
+        // Rispondeva e poi tace: via dopo GUEST_MISSES controlli, non al primo
+        assert!((1..GUEST_MISSES).all(|_| !guest_gone(&mut g, &None)));
+        assert!(guest_gone(&mut g, &None));
+        // Falco riavviato: risponde ma non è più qui. Una risposta buona azzera il conto
+        let mut g = guest();
+        assert!(!guest_gone(&mut g, &says(Some(false))));
+        assert!(!guest_gone(&mut g, &says(Some(true))));
+        assert!((1..GUEST_MISSES).all(|_| !guest_gone(&mut g, &says(Some(false)))));
+        assert!(guest_gone(&mut g, &says(Some(false))));
     }
 
     #[test]

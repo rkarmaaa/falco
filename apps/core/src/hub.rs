@@ -306,6 +306,11 @@ pub async fn join_network(core: &Shared) -> anyhow::Result<()> {
         // Resta collegato anche senza la sessione utente aperta (servizio di Windows)
         args.push("--unattended");
     }
+    // Il login riparte dai valori iniziali: senza, solo un amministratore piloterebbe il servizio
+    let user = std::env::var("USER").unwrap_or_default();
+    if ts.is_falco_daemon() && !user.is_empty() {
+        args.extend(["--operator", &user]);
+    }
     ts.run(&args).await.context("collegamento alla rete Falco non riuscito")?;
     let c = core.lock().await;
     c.poke.notify_one();
@@ -364,6 +369,42 @@ async fn on_falco_network(ts: &falco_net::tailscale::Tailscale) -> bool {
     })
 }
 
+/// Installa la rete e la usa subito; il collegamento alla rete Falco segue da solo.
+pub async fn install_network(core: &Shared) -> anyhow::Result<()> {
+    let dir = core.lock().await.data_dir.join("downloads");
+    std::fs::create_dir_all(&dir)?;
+    crate::platform::install_tailscale(&dir).await?;
+    let mut c = core.lock().await;
+    c.net = falco_net::tailscale::Tailscale::detect();
+    c.emit(events::PRESENCE_CHANGED, json!({ "self": { "tailscale": true } }));
+    drop(c);
+    poke();
+    Ok(())
+}
+
+/// Rete mancante o servizio di una versione vecchia: Falco la prepara da solo, una volta per
+/// avvio e solo a finestra aperta, perché il sistema chiede una conferma.
+async fn ensure_network(core: &Shared) {
+    if crate::platform::network_asked() {
+        return;
+    }
+    let ts = {
+        let c = core.lock().await;
+        let needs = !matches!(c.config.config().network.provider, Provider::Lan | Provider::Direct);
+        if c.me.is_none() || c.ui_clients == 0 || !needs {
+            return;
+        }
+        c.net.clone()
+    };
+    if ts.installed() && !(ts.is_falco_daemon() && crate::platform::daemon_outdated().await) {
+        return;
+    }
+    if let Err(e) = install_network(core).await {
+        tracing::warn!("rete non preparata: {e:#}");
+        core.lock().await.errors.push("net.install", None, &format!("{e:#}"), None);
+    }
+}
+
 /// Rete Falco scelta, profilo pronto e Tailscale installato ma senza login: si collega da solo.
 async fn auto_join(core: &Shared) {
     if AUTO_JOINED.load(Ordering::Relaxed) {
@@ -394,6 +435,7 @@ pub async fn run(core: Shared) {
     let mut seen_invites: Option<HashSet<String>> = None;
     let mut last = Requests::default();
     loop {
+        ensure_network(&core).await;
         auto_join(&core).await;
         if ctx(&core).await.is_ok() {
             match requests(&core).await {

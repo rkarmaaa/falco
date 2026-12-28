@@ -187,7 +187,7 @@
       "lastSession": "Latenza dell'ultima partita"
     },
     "action": {
-      "installTailscale": "Installa Tailscale dal sito ufficiale, poi riapri Falco.",
+      "installTailscale": "Chiudi e riapri Falco: prepara la rete da solo, tu confermi la richiesta del sistema.",
       "loginTailscale": "Accedi a Tailscale con Google, Microsoft o GitHub.",
       "startTailscale": "Apri Tailscale e premi «Connect».",
       "disableExitNode": "Disattiva l'exit node durante il gioco: aggiunge latenza.",
@@ -214,7 +214,7 @@
   "core": {
     "offlineTitle": "Non riesco a parlare con Falco.",
     "offlineWhy": "Il servizio in background sembra chiuso.",
-    "offlineFix": "Riaprilo dal menu Start o dal Launchpad: questa finestra si ricollega da sola."
+    "offlineFix": "Falco sta provando a riavviarlo da solo. Se l'avviso resta, chiudi e riapri Falco."
   },
   "errors": {
     "notImplemented": "Questa funzione arriva con la milestone {milestone}.",
@@ -384,7 +384,7 @@
       "running": "Rete pronta.",
       "needsLogin": "Falco collegherà la rete da solo, senza account.",
       "stopped": "La rete è spenta: Falco la riaccende quando serve.",
-      "missing": "Falco installa da solo la rete sicura (Tailscale): conferma la richiesta del sistema, nessun account da creare."
+      "missing": "Falco prepara da solo la rete sicura, in background: conferma la richiesta del sistema, nessuna app o account in più."
     },
     "preparingNetwork": "Preparo la rete… conferma la richiesta del sistema",
     "creating": "Creo il profilo…",

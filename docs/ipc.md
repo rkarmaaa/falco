@@ -84,6 +84,7 @@ JSON-RPC 2.0, un messaggio JSON per riga, su named pipe `\\.\pipe\falco-core-<ut
 | `update.available` | `{ version, notes }` | M6 |
 | `update.progress` | `{ step }` | M6 |
 | `ui.openLink` | `{ link }` | M6 |
+| `app.quit` | — : il core si sta chiudendo da «Esci», la finestra si chiude con lui | M6 |
 
 ## Codici di errore
 

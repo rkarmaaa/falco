@@ -38,9 +38,18 @@ fn primary_screen() -> ((u32, u32), u16) {
     display_info::DisplayInfo::all()
         .ok()
         .and_then(|all| all.into_iter().find(|d| d.is_primary))
-        // display-info restituisce già pixel fisici: nessuna moltiplicazione per la scala
-        .map(|d| ((d.width.min(3840), d.height.min(2160)), d.frequency.round() as u16))
+        .map(|d| (physical_size(d.width, d.height, d.scale_factor), d.frequency.round() as u16))
+        // Alcuni schermi (macOS) non dichiarano la frequenza
+        .map(|(size, hz)| (size, if hz == 0 { 60 } else { hz }))
         .unwrap_or(((1920, 1080), 60))
+}
+
+/// Pixel fisici dello schermo, al massimo 4K. display-info li dà già così su Windows; su macOS dà
+/// i punti, e uno schermo Retina riceveva lo stream a metà risoluzione.
+fn physical_size(w: u32, h: u32, scale: f32) -> (u32, u32) {
+    let scale = if cfg!(target_os = "macos") { scale.max(1.0) } else { 1.0 };
+    let px = |v: u32| (v as f32 * scale).round() as u32;
+    (px(w).min(3840), px(h).min(2160))
 }
 
 fn parse_res(s: &str) -> Option<(u32, u32)> {
@@ -265,17 +274,17 @@ pub async fn join(
 ) -> anyhow::Result<()> {
     let bin = falco_engines::locate::moonlight().context("motore client non trovato")?;
     let (cfg, ts) = {
-        let c = core.lock().await;
+        let mut c = core.lock().await;
         if c.streaming {
             bail!("c'è già una sessione attiva");
         }
+        c.streaming = true;
         (c.config.config().clone(), c.net.clone())
     };
     let net = crate::core::Core::net_status(ts).await;
     let req = {
-        let mut c = core.lock().await;
+        let c = core.lock().await;
         let path = c.path_to(&address, &net);
-        c.streaming = true;
         let mut req = plan(&cfg, &address, path, &app);
         // In finestra: la UI la incorpora e gestisce lei lo schermo intero
         if cfg!(windows) {
@@ -333,27 +342,26 @@ pub async fn join(
             // Dopo «Connection terminated» Moonlight stampa ancora le statistiche: 3 s per leggerle
             let wait = ending.map(|t| t + Duration::from_secs(3));
             tokio::select! {
-                ev = events.recv() => match ev {
-                    Some(EngineEvent::Connecting) => core.lock().await.emit(events::SESSION_STATS, json!({ "phase": "connecting" })),
-                    Some(EngineEvent::Connected) => {
+                Some(ev) = events.recv() => match ev {
+                    EngineEvent::Connecting => core.lock().await.emit(events::SESSION_STATS, json!({ "phase": "connecting" })),
+                    EngineEvent::Connected => {
                         connected = true;
                         core.lock().await.emit(events::SESSION_STATS, json!({ "phase": "connected" }));
                     }
-                    Some(EngineEvent::Stats { rtt_ms, fps, bitrate_kbps, path }) => core.lock().await.emit(
+                    EngineEvent::Stats { rtt_ms, fps, bitrate_kbps, path } => core.lock().await.emit(
                         events::SESSION_STATS,
                         json!({ "phase": "stats", "rttMs": rtt_ms, "fps": fps, "bitrateKbps": bitrate_kbps, "path": path }),
                     ),
-                    Some(EngineEvent::Ended { reason: r }) => {
+                    EngineEvent::Ended { reason: r } => {
                         reason = r;
                         ending.get_or_insert_with(tokio::time::Instant::now);
                     }
-                    Some(EngineEvent::Summary(s)) => {
+                    EngineEvent::Summary(s) => {
                         summary = Some(s);
                         // Moonlight resta aperto con un messaggio: lo chiudiamo noi
                         let _ = child.kill().await;
                         break;
                     }
-                    None => {}
                 },
                 _ = child.wait() => break,
                 _ = &mut stop_rx, if ending.is_none() => {
@@ -385,8 +393,8 @@ pub async fn join(
         {
             let addr = c.live.get(&fid).and_then(|l| l.address.clone());
             if let Some(addr) = addr {
-                tokio::task::spawn_blocking(move || {
-                    crate::social::fpp_call(
+                c.leaving = Some(tokio::task::spawn_blocking(move || {
+                    let _ = crate::social::fpp_call(
                         &me,
                         "POST",
                         &addr,
@@ -394,8 +402,8 @@ pub async fn join(
                         Some(&json!({})),
                         None,
                         Duration::from_secs(3),
-                    )
-                });
+                    );
+                }));
             }
         }
         let _ = c.db.log_session(&falco_store::db::SessionRow {
@@ -475,6 +483,14 @@ mod tests {
         assert!(is_local("127.0.0.1:49989", &[]));
         assert!(is_local("100.70.2.107", &[me]));
         assert!(!is_local("100.64.0.9", &[me]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn retina_screens_use_physical_pixels() {
+        assert_eq!(physical_size(1440, 900, 2.0), (2880, 1800));
+        assert_eq!(physical_size(1920, 1080, 1.0), (1920, 1080));
+        assert_eq!(physical_size(3008, 1692, 2.0), (3840, 2160));
     }
 
     #[test]

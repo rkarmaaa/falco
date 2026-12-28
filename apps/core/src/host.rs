@@ -82,13 +82,6 @@ fn encoder_pref(e: Encoder) -> &'static str {
     }
 }
 
-fn device_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "falco-host".into())
-        .to_lowercase()
-}
-
 impl Host {
     pub fn new(data_dir: &Path) -> Self {
         Self {
@@ -139,7 +132,7 @@ impl Host {
             fec_percent: fec,
             base_port: cfg.network.sunshine_base_port,
             // Nome distinto da un eventuale Sunshine già presente sullo stesso PC
-            name: format!("{} (Falco)", device_name()),
+            name: format!("{} (Falco)", crate::platform::device_name()),
             dir: self.dir.clone(),
             overrides: {
                 let mut o: std::collections::BTreeMap<String, String> = cfg
@@ -329,11 +322,10 @@ async fn stop_stale_engine(bin: &Path, conf: &Path) -> bool {
     killed
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn accented_dir_gets_ascii_path() {
         let base = tempfile::tempdir().unwrap();

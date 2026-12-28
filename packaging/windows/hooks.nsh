@@ -24,6 +24,17 @@
   IfFileExists "$INSTDIR\engines\vigembus\ViGEmBus-setup.exe" 0 falco_vigem_done
   ExecWait '"$INSTDIR\engines\vigembus\ViGEmBus-setup.exe" /exenoui /qn /norestart'
   falco_vigem_done:
+  ; Rete (ADR 0020): client Tailscale ufficiale, senza la sua icona. Lo scarica e lo verifica il
+  ; core. Se non riesce (niente Internet) Falco ci riprova da solo al primo avvio. Non durante gli
+  ; aggiornamenti automatici: chi l'ha tolto non se lo ritrova.
+  IfSilent falco_net_done
+  ClearErrors
+  ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\Tailscale" "ImagePath"
+  IfErrors 0 falco_net_done
+  DetailPrint "Preparo la rete sicura (circa 170 MB)..."
+  nsExec::Exec '"$INSTDIR\falco-core.exe" --install-network'
+  Pop $0
+  falco_net_done:
   ; Streaming in ingresso solo dagli intervalli di Tailscale (100.64.0.0/10, fd7a:115c:a1e0::/48)
   nsExec::Exec 'netsh advfirewall firewall delete rule name="Falco Sunshine"'
   nsExec::Exec 'netsh advfirewall firewall add rule name="Falco Sunshine" dir=in action=allow program="$INSTDIR\engines\sunshine\sunshine.exe" remoteip=100.64.0.0/10,fd7a:115c:a1e0::/48 enable=yes'
