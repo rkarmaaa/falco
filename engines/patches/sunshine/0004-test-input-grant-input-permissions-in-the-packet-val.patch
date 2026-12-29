@@ -1,0 +1,31 @@
+From 2b32a50f5c16607333bfbe685fd2965ef8f1abff Mon Sep 17 00:00:00 2001
+From: falco <falco@localhost>
+Date: Tue, 29 Dec 2026 02:26:10 +0100
+Subject: [PATCH] test(input): grant input permissions in the packet validation
+ test
+
+Clients may use no input device until the host allows it, so the valid packets
+of this test were dropped. Check that default first, then grant the devices.
+---
+ tests/unit/test_input.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/tests/unit/test_input.cpp b/tests/unit/test_input.cpp
+index 84e9bad..fc647a4 100644
+--- a/tests/unit/test_input.cpp
++++ b/tests/unit/test_input.cpp
+@@ -231,6 +231,11 @@ TEST_F(InputGamepadSessionTest, RejectsMalformedBatchablePacketsAtQueueIngress)
+     input_packet_spec_t {SS_CONTROLLER_MOTION_MAGIC, sizeof(SS_CONTROLLER_MOTION_PACKET)},
+   };
+ 
++  // Falco: a client without permissions queues nothing, so grant them before checking valid packets
++  input::passthrough(stream_input, make_input_packet(SS_PEN_MAGIC, sizeof(SS_PEN_PACKET) - sizeof(std::uint32_t), sizeof(SS_PEN_PACKET)));
++  EXPECT_EQ(input::testing::queued_input_packet_count(stream_input), 0);
++  input::set_client_inputs("packet-validation-client", input::CLIENT_INPUT_KEYBOARD | input::CLIENT_INPUT_MOUSE | input::CLIENT_INPUT_CONTROLLER);
++
+   std::size_t valid_packet_count = 0;
+   for (const auto &[magic, size] : batchable_packet_specs) {
+     const auto declared_size = static_cast<std::uint32_t>(size - sizeof(std::uint32_t));
+-- 
+2.55.0.windows.2
+
