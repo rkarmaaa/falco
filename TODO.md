@@ -5,7 +5,7 @@ Stato delle milestone del §16 di [docs/falco-spec.md](docs/falco-spec.md). Una 
 ## M0 · Fondamenta
 
 - [x] Monorepo come nel §3 (workspace Cargo + app Tauri/Vue)
-- [ ] CI su Windows e macOS (arm64 e x86_64): workflow scritto in `.github/workflows/ci.yml`, da verificare al primo push
+- [x] CI su Windows e macOS (arm64 e x86_64): `.github/workflows/ci.yml`, verde dal 2026-12-29
 - [ ] Fork di Sunshine e moonlight-qt compilati in CI, con lo script di sincronizzazione (servono i repository dei fork: vedi [engines/README.md](engines/README.md))
 - [ ] Spike chiusi, ognuno con un ADR (chiusi: 0006, 0007; aperti: [0009](docs/adr/0009-spike-tailscale-inviti.md), [0010](docs/adr/0010-spike-webview2.md), [0011](docs/adr/0011-spike-apollo.md))
 - [x] Core minimo: icona nel tray, IPC verso la UI, config TOML

@@ -22,6 +22,7 @@ Formato [Keep a Changelog](https://keepachangelog.com/it/1.1.0/), versioni [SemV
 - Controller PlayStation dell'ospite non visti da molti giochi: arrivano all'host come Xbox 360 ([ADR 0019](docs/adr/0019-controller-xbox-360.md)). Da provare con un DualSense; serve aggiornare l'host.
 - Durante «Entra» la finestra non riceveva altri aggiornamenti fino a 3 minuti.
 - Se il servizio si ferma, la finestra lo riavvia da sola con attese crescenti.
+- Windows: annullando la conferma per preparare la rete, Falco la dava per installata; ora segnala che manca.
 - «Esci» aspetta che il motore di condivisione sia davvero chiuso.
 - Un ospite che rientrava poteva essere respinto per sessione piena; gli ospiti restavano in elenco dopo lo stop dell'host.
 

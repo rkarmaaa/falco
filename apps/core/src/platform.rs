@@ -88,11 +88,21 @@ const TAILSCALE_URL: &str = "https://pkgs.tailscale.com/stable/tailscale-setup-l
 fn windows_install_script(msi: &str) -> String {
     let msi = msi.replace('\'', "''");
     format!(
-        "$p = Start-Process msiexec -Wait -PassThru -ArgumentList '/i \"{msi}\" /quiet /norestart \
+        "$ErrorActionPreference = 'Stop'; $p = Start-Process msiexec -Wait -PassThru -ArgumentList '/i \"{msi}\" /quiet /norestart \
          TS_NOLAUNCH=1 TS_UNATTENDEDMODE=always TS_INSTALLUPDATES=always'; \
          Remove-Item -Force -ErrorAction SilentlyContinue \
          (Join-Path ([Environment]::GetFolderPath('CommonStartup')) 'Tailscale.lnk'); \
          if ($p.ExitCode -eq 3010) {{ exit 0 }}; exit $p.ExitCode"
+    )
+}
+
+/// Avvia un programma, lo aspetta e ne restituisce il codice di uscita. Senza `Stop`, se non parte
+/// (UAC annullata) `$p` resta vuoto ed `exit $null` vale 0: la rete risultava installata.
+fn run_and_wait_script(program: &str, args: &str) -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $p = Start-Process {program} -Wait -PassThru -WindowStyle Hidden -ArgumentList '{args}'; \
+         exit $p.ExitCode"
     )
 }
 
@@ -116,9 +126,9 @@ async fn install_windows_client(download_dir: &Path) -> anyhow::Result<()> {
     verify_signature(&file).await?;
     // Una richiesta UAC, nessuna se lo chiama l'installer di Falco (già amministratore)
     let inner = encoded_powershell(&windows_install_script(&file.to_string_lossy()));
-    let script = format!(
-        "$p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden \
-         -ArgumentList '-NoProfile -NonInteractive -EncodedCommand {inner}'; exit $p.ExitCode"
+    let script = run_and_wait_script(
+        "powershell -Verb RunAs",
+        &format!("-NoProfile -NonInteractive -EncodedCommand {inner}"),
     );
     let status = no_window(tokio::process::Command::new("powershell").args([
         "-NoProfile",
@@ -280,6 +290,20 @@ mod tests {
         assert!(s.contains("--operator='io'"));
         let ps = windows_install_script(r"C:\Users\l'altro\t.msi");
         assert!(ps.contains(r"C:\Users\l''altro\t.msi"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_does_not_start_is_a_failure() {
+        let code = |program: &str, args: &str| {
+            let script = run_and_wait_script(program, args);
+            let mut cmd = std::process::Command::new("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+            cmd.output().unwrap().status.code()
+        };
+        assert_eq!(code("cmd", "/c exit 0"), Some(0));
+        assert_eq!(code("cmd", "/c exit 7"), Some(7));
+        assert_ne!(code("falco-che-non-esiste.exe", "x"), Some(0));
     }
 
     #[cfg(target_os = "macos")]
