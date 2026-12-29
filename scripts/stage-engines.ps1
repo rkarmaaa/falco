@@ -55,3 +55,5 @@ $vigemOut = Join-Path $dest "vigembus"
 New-Item -ItemType Directory -Force $vigemOut | Out-Null
 Copy-Item $vigemCache (Join-Path $vigemOut "ViGEmBus-setup.exe") -Force
 Write-Host "ok  vigembus $vigemVersion (SHA-256 verificato)"
+# robocopy finisce con 1 quando ha copiato file: senza, la CI lo prende per un errore
+exit 0
