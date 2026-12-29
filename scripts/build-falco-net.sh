@@ -26,5 +26,8 @@ for a in "${archs[@]}"; do
   bins+=("$work/falco-net-$a")
 done
 lipo -create -output "$out/falco-net" "${bins[@]}"
+# Go non firma il binario Intel compilato da un Mac ARM: senza firma codesign rifiuta tutta Falco.app
+codesign --force --sign - --identifier app.falco.net "$out/falco-net"
+codesign --verify --strict "$out/falco-net"
 install -m 644 "$src/LICENSE" "$out/falco-net-LICENSE.txt"
 echo "ok  $out/falco-net ($version, $(lipo -archs "$out/falco-net"))"
