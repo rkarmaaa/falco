@@ -1,7 +1,7 @@
 //! Aggiornamenti (ADR 0008): manifest nel formato dell'updater di Tauri, firma minisign,
 //! installazione silenziosa senza procedure manuali.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail};
 use data_encoding::BASE64;
@@ -118,7 +118,7 @@ pub async fn install(shared: &Shared) -> anyhow::Result<()> {
     .await??;
     let sig = m.platforms[platform_key()].signature.clone();
     verify(&bytes, &sig, PUBLIC_KEY)?;
-    let file = dir.join(if cfg!(windows) { "falco-setup.exe" } else { "falco.app.tar.gz" });
+    let file = dir.join(PACKAGE);
     std::fs::write(&file, &bytes)?;
     {
         let c = shared.lock().await;
@@ -144,6 +144,7 @@ pub async fn install(shared: &Shared) -> anyhow::Result<()> {
             .status()
             .context("installer non avviato")?;
         if !status.success() {
+            let _ = std::fs::remove_file(&file);
             bail!("aggiornamento annullato: serve confermare la richiesta di Windows");
         }
     } else {
@@ -185,7 +186,20 @@ pub async fn install(shared: &Shared) -> anyhow::Result<()> {
     std::process::exit(0);
 }
 
-/// All'avvio e ogni 6 ore; in modalità automatica installa quando non si gioca.
+/// Pacchetto scaricato, nella cartella `updates` dei dati.
+const PACKAGE: &str = if cfg!(windows) { "falco-setup.exe" } else { "falco.app.tar.gz" };
+
+/// Toglie il pacchetto di un aggiornamento già fatto (decine di MB). Solo se è più vecchio di
+/// `started`: uno scaricato da questo core può essere in attesa della conferma di Windows.
+/// Se l'installer è ancora aperto il file è bloccato: si riprova al giro dopo.
+fn remove_old_package(data_dir: &std::path::Path, started: SystemTime) {
+    let file = data_dir.join("updates").join(PACKAGE);
+    let old = std::fs::metadata(&file).and_then(|m| m.modified()).is_ok_and(|t| t < started);
+    if old && let Err(e) = std::fs::remove_file(&file) {
+        tracing::info!("pacchetto dell'aggiornamento non eliminato: {e}");
+    }
+}
+
 /// File lasciato prima di aggiornare se la finestra era aperta: il core nuovo la riapre.
 fn reopen_marker(data_dir: &std::path::Path) -> std::path::PathBuf {
     data_dir.join("updates").join("reopen-ui")
@@ -208,9 +222,13 @@ fn busy(c: &crate::core::Core) -> bool {
         || crate::invites::pairing_active()
 }
 
+/// All'avvio e ogni 6 ore; in modalità automatica installa quando non si gioca.
 pub async fn run(shared: Shared) {
+    let started = SystemTime::now();
+    let data_dir = shared.lock().await.data_dir.clone();
     tokio::time::sleep(Duration::from_secs(20)).await;
     loop {
+        remove_old_package(&data_dir, started);
         let mode = shared.lock().await.config.config().general.updates;
         let mut pending = false;
         if mode != Updates::Off {
@@ -258,6 +276,20 @@ mod tests {
         let mut tampered = bin.to_vec();
         tampered[0] ^= 1;
         assert!(verify(&tampered, sig, PUBLIC_KEY).is_err());
+    }
+
+    #[test]
+    fn only_packages_from_before_start_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("updates").join(PACKAGE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        let hour = Duration::from_secs(3600);
+        remove_old_package(dir.path(), SystemTime::now() - hour);
+        assert!(file.exists(), "scaricato da questo core: può servire ancora");
+        remove_old_package(dir.path(), SystemTime::now() + hour);
+        assert!(!file.exists());
+        remove_old_package(dir.path(), SystemTime::now());
     }
 
     #[test]

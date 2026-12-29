@@ -7,8 +7,24 @@
   ; /T chiude anche il Sunshine avviato dal core, senza toccare altri Sunshine del sistema
 !macroend
 
+; I motori si reinstallano da zero: così un aggiornamento toglie anche i file che il pacchetto non
+; contiene più (ADR 0021). Qui non c'è nulla dell'utente: i dati stanno in %LOCALAPPDATA%\Falco.
+!macro FALCO_CLEAN_ENGINES
+  RMDir /r "$INSTDIR\engines"
+!macroend
+
+; L'installer del driver serve solo durante l'installazione. Windows mostra il peso senza.
+!macro FALCO_DROP_VIGEM
+  RMDir /r "$INSTDIR\engines\vigembus"
+  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+  WriteRegDWORD SHCTX "${UNINSTKEY}" "EstimatedSize" "$0"
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
   !insertmacro FALCO_KILL
+  ; Un attimo perché Windows rilasci i file dei processi appena chiusi
+  Sleep 500
+  !insertmacro FALCO_CLEAN_ENGINES
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
@@ -24,6 +40,7 @@
   IfFileExists "$INSTDIR\engines\vigembus\ViGEmBus-setup.exe" 0 falco_vigem_done
   ExecWait '"$INSTDIR\engines\vigembus\ViGEmBus-setup.exe" /exenoui /qn /norestart'
   falco_vigem_done:
+  !insertmacro FALCO_DROP_VIGEM
   ; Rete (ADR 0020): client Tailscale ufficiale, senza la sua icona. Lo scarica e lo verifica il
   ; core. Se non riesce (niente Internet) Falco ci riprova da solo al primo avvio. Non durante gli
   ; aggiornamenti automatici: chi l'ha tolto non se lo ritrova.

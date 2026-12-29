@@ -56,5 +56,9 @@ if [[ "${FALCO_SUNSHINE_TESTS:-OFF}" == ON ]]; then
 fi
 
 mkdir -p "$out"
-cp "$src/cmake-build-release/sunshine.exe" "$out/sunshine.exe"
+# I dati di debug (circa 30 MB) restano fuori dal pacchetto, in sunshine.debug: servono a leggere i
+# crash con gdb o addr2line (ADR 0021)
+objcopy --only-keep-debug "$src/cmake-build-release/sunshine.exe" "$out/sunshine.debug"
+strip --strip-all -o "$out/sunshine.exe" "$src/cmake-build-release/sunshine.exe"
+(cd "$out" && objcopy --add-gnu-debuglink=sunshine.debug sunshine.exe)
 echo "ok  $out/sunshine.exe"

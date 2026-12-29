@@ -2,6 +2,13 @@
 
 Formato [Keep a Changelog](https://keepachangelog.com/it/1.1.0/), versioni [SemVer](https://semver.org/lang/it/).
 
+## [1.0.0-rc.17] - 2026-12-29 · Beta
+
+### Modificato
+
+- Windows: Falco occupa circa 70 MB in meno ([ADR 0021](docs/adr/0021-pacchetto-leggero.md)). Via dati di debug, strumenti e librerie che non usa.
+- Windows: ogni aggiornamento elimina i file delle versioni precedenti che non servono più, compreso l'installer scaricato.
+
 ## [1.0.0-rc.16] - 2026-12-29 · Beta
 
 ### Aggiunto

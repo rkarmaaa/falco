@@ -44,6 +44,13 @@ jobs:
           name: sunshine
           path: target/sunshine/sunshine.exe
           if-no-files-found: error
+      # Per leggere i crash: non entra nel pacchetto (ADR 0021)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sunshine-debug
+          path: target/sunshine/sunshine.debug
+          if-no-files-found: error
+          retention-days: 90
 
   windows:
     name: Pacchetto · windows-x64
@@ -136,4 +143,6 @@ jobs:
     uses: ./.github/workflows/macos.yml
     with:
       tag: ${{ github.ref_name }}
+      # I Mac ARM di GitHub restano spesso in coda fino all'annullamento
+      runner: macos-15-intel
     secrets: inherit

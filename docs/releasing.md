@@ -36,7 +36,7 @@ Account personale `rkarmaaa`, repository `rkarmaaa/falco` (nessuna organizzazion
 ## Pubblicare una versione
 
 1. Aggiorna `version` in `Cargo.toml`, `apps/ui/package.json`, `apps/ui/src-tauri/tauri.conf.json` e il `CHANGELOG.md`.
-2. Crea il tag e fai push: `git tag beta-1.0.0-rc.16 && git push origin beta-1.0.0-rc.16` (o `v1.0.0`).
+2. Crea il tag e fai push: `git tag beta-1.0.0-rc.17 && git push origin beta-1.0.0-rc.17` (o `v1.0.0`).
 3. `release.yml` compila il Sunshine di Falco e l'installer Windows, li firma per l'updater, pubblica la release con le note del changelog e poi aggiunge il Mac (`macos.yml`). Se una compilazione fallisce non pubblica nulla. Per una prova senza pubblicare: Actions → Release → *Run workflow*.
 
 ### Dal PC Windows, senza CI

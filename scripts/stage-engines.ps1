@@ -6,7 +6,8 @@
 param(
   [string]$Profile = "debug",
   [string]$SunshineDir = "C:\Program Files\Sunshine",
-  [string]$MoonlightDir = "C:\Program Files\Moonlight Game Streaming"
+  [string]$MoonlightDir = "C:\Program Files\Moonlight Game Streaming",
+  [int]$MaxSizeMB = 150
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -18,7 +19,8 @@ foreach ($pair in @(@($SunshineDir, "sunshine", "sunshine.exe"), @($MoonlightDir
   $out = Join-Path $dest $name
   New-Item -ItemType Directory -Force $out | Out-Null
   # Solo i file del programma: niente config, log o credenziali dell'installazione utente
-  robocopy $src $out /E /NFL /NDL /NJH /NJS /XD config | Out-Null
+  # /MIR: via anche i file rimasti da versioni precedenti dei motori
+  robocopy $src $out /MIR /NFL /NDL /NJH /NJS /XD config | Out-Null
   if ($LASTEXITCODE -ge 8) { throw "Copia di $name non riuscita ($LASTEXITCODE)" }
   Write-Host "ok  $name -> $out"
 }
@@ -34,6 +36,21 @@ if (Test-Path $fork) {
   Write-Host "ok  sunshine di Falco ($fork)"
 } else {
   Write-Warning "target\sunshine\sunshine.exe assente: uso Sunshine ufficiale, l'audio sarà quello di tutto il PC. Compila con scripts/build-sunshine.sh"
+}
+
+# Parti che Falco non usa (ADR 0021): strumenti diagnostici di Sunshine, stili di Qt diversi da
+# Material, traduzioni di Qt, una libreria di FFmpeg che nessun file di Moonlight importa.
+# Se un nome cambia in una versione nuova dei motori lo script si ferma: la lista va rivista.
+$unused = @(
+  "sunshine\tools\dxgi-info.exe", "sunshine\tools\audio-info.exe",
+  "moonlight\translations", "moonlight\avformat-63.dll", "moonlight\Qt6QuickNativeStyle.dll",
+  "moonlight\Qt6QuickControls2Windows.dll", "moonlight\Qt6QuickControls2FluentWinUI3.dll"
+)
+foreach ($item in $unused) {
+  $path = Join-Path $dest $item
+  if (Test-Path $path) { Remove-Item -Recurse -Force $path }
+  elseif ($Profile -eq "release") { throw "Parte da togliere non trovata: $item (motori aggiornati? vedi ADR 0021)" }
+  else { Write-Warning "Parte da togliere non trovata: $item" }
 }
 
 # ViGEmBus: driver dei controller virtuali (Xbox 360 / DualShock 4) che Sunshine usa per i gamepad
@@ -55,5 +72,10 @@ $vigemOut = Join-Path $dest "vigembus"
 New-Item -ItemType Directory -Force $vigemOut | Out-Null
 Copy-Item $vigemCache (Join-Path $vigemOut "ViGEmBus-setup.exe") -Force
 Write-Host "ok  vigembus $vigemVersion (SHA-256 verificato)"
+
+# Limite di peso (ADR 0021): meglio fermarsi qui che pubblicare di nuovo dati di debug o doppioni
+$size = (Get-ChildItem -Recurse -File $dest | Measure-Object Length -Sum).Sum / 1MB
+Write-Host ("ok  motori: {0:N1} MB" -f $size)
+if ($Profile -eq "release" -and $size -gt $MaxSizeMB) { throw ("Motori troppo pesanti: {0:N1} MB, limite $MaxSizeMB" -f $size) }
 # robocopy finisce con 1 quando ha copiato file: senza, la CI lo prende per un errore
 exit 0

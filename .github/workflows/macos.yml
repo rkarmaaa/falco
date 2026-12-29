@@ -18,6 +18,9 @@ on:
       tag:
         type: string
         required: true
+      runner:
+        type: string
+        default: macos-latest
 
 permissions:
   contents: write

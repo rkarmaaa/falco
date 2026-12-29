@@ -530,6 +530,7 @@ Falco non sta mai nel percorso dei pacchetti di gioco, quindi la latenza aggiunt
 | Avvio del core fino all'icona in tray | < 300 ms |
 | Apertura della finestra fino al primo frame disegnato | < 800 ms a freddo, < 300 ms a caldo |
 | Dimensione core + UI (motori esclusi) | < 15 MB |
+| Dimensione dei motori su Windows ([ADR 0021](adr/0021-pacchetto-leggero.md)) | < 150 MB |
 | Scritture su disco durante lo streaming | Solo errori |
 
 **Core**
