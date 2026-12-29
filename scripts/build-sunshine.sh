@@ -12,6 +12,8 @@ patches="$root/engines/patches/sunshine"
 out="$root/target/sunshine"
 
 deps=(git cmake ninja boost cppwinrt curl-winssl miniupnpc onevpl openssl opus toolchain MinHook)
+# MSYS2 l'ha tolta da gcc (16.2.0-9): serve al collegamento statico
+[[ -f /ucrt64/lib/libatomic.a ]] || deps+=(libatomic)
 missing=()
 for d in "${deps[@]}"; do
   [[ "$d" == git ]] && pkg=git || pkg="mingw-w64-ucrt-x86_64-$d"
