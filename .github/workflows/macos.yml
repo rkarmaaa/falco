@@ -9,6 +9,9 @@ on:
       tag:
         description: "Release a cui aggiungere il Mac (es. beta-1.0.0-rc.9)"
         required: true
+      runner:
+        description: "Mac di GitHub: macos-15-intel se quelli ARM sono tutti occupati"
+        default: macos-latest
   # Chiamato da release.yml dopo la pubblicazione di Windows
   workflow_call:
     inputs:
@@ -21,7 +24,7 @@ permissions:
 
 jobs:
   mac:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     env:
       FALCO_HUB_URL: https://falcoapp.pages.dev
       # Chiave minisign dell'updater (segreti del repository, ADR 0008)
