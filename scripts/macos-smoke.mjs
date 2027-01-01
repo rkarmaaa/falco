@@ -74,7 +74,8 @@ try {
   const ui = run('falco-ui', []);
   // Una connessione è questa prova, l'altra è la finestra
   await until('la finestra si collega', 40, async () => (await call('debug.report', 30)).state.uiClients >= 2);
-  await sleep(5000);
+  // Il tempo di mostrare l'avviso sul portachiavi, da controllare nella schermata
+  await sleep(8000);
   if (ui.exitCode !== null) throw new Error('la finestra si è chiusa');
   await call('state.snapshot');
   if (shot) execFileSync('screencapture', ['-x', shot]);

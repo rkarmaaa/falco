@@ -269,7 +269,7 @@ async fn keychain_ready(core: &Shared) -> Result<bool, RpcError> {
         c.keychain.subscribe()
     };
     let wait = state.wait_for(|k| *k != Keychain::Loading);
-    match tokio::time::timeout(std::time::Duration::from_secs(5), wait).await {
+    match tokio::time::timeout(std::time::Duration::from_secs(2), wait).await {
         Err(_) => Ok(false),
         Ok(Ok(k)) => match &*k {
             Keychain::Failed(why) => Err(RpcError::new(codes::INTERNAL, why.clone())),

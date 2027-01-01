@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # A mano: prova anche su Mac ARM
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -14,18 +16,15 @@ env:
 
 jobs:
   rust:
-    name: Rust · ${{ matrix.name }}
+    name: Rust · ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: windows-x64, os: windows-latest }
-          - { name: macos-arm64, os: macos-latest }
-          - { name: macos-x64, os: macos-15-intel }
+        # Mac ARM solo a mano: GitHub ne ha pochi e dopo 15 minuti di coda annulla il job, che
+        # segnava rossa tutta la CI. Il codice ARM si compila comunque in macos.yml
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["windows-latest","macos-15-intel","macos-latest"]' || '["windows-latest","macos-15-intel"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    # Mac ARM spesso introvabili su GitHub: se il job viene annullato non blocca gli altri
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
