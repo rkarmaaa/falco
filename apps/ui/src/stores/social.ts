@@ -1,6 +1,7 @@
 // Profilo, amici e inviti. Gli aggiornamenti arrivano dagli eventi del core.
 import { reactive, readonly, watch } from 'vue';
 import { i18n } from '@/i18n';
+import { Cancelled } from './errors';
 import {
   getTransport,
   rpc,
@@ -95,7 +96,8 @@ export async function watchOnly(friendId: string): Promise<void> {
 
 export async function loadProfile(): Promise<void> {
   state.profile = await rpc<MyProfile>('profile.get');
-  state.profileLoaded = true;
+  // In attesa del portachiavi non si apre l'onboarding: il profilo può esserci già
+  state.profileLoaded = !state.profile.waiting;
 }
 
 export async function loadFriends(): Promise<void> {
@@ -106,18 +108,32 @@ export async function loadInvites(): Promise<void> {
   state.invites = await rpc<InviteRow[]>('invite.list');
 }
 
+/** Aggiunge un avviso se non c'è già: eventi e `host.pending` possono portare lo stesso. */
+function addOnce<T>(list: T[], key: keyof T, items: T[]): void {
+  for (const x of items) if (!list.some((y) => y[key] === x[key])) list.push(x);
+}
+
+/** Richieste arrivate a finestra chiusa: la notifica apre Falco, e qui devono esserci ancora. */
+async function loadPending(): Promise<void> {
+  const r = await rpc<Pick<SocialStore, 'knocks' | 'requests' | 'playInvites'>>('host.pending');
+  addOnce(state.knocks, 'friendId', r.knocks);
+  addOnce(state.requests, 'requestId', r.requests);
+  addOnce(state.playInvites, 'friendId', r.playInvites);
+}
+
 /** Tutto ciò che dipende dal core: si rilegge a ogni (ri)collegamento. */
-function reload(): Promise<void> {
-  return Promise.all([loadProfile(), loadFriends(), loadInvites(), loadHub()]).then(
-    () => {},
-    () => {},
-  );
+async function reload(): Promise<void> {
+  await Promise.allSettled([loadProfile().then(loadHub), loadFriends(), loadInvites(), loadPending(), loadGuests()]);
 }
 
 export async function initSocial(): Promise<void> {
   const t = await getTransport();
   t.onConnection((ok) => {
-    if (ok) void reload();
+    if (ok) return void reload();
+    // Il core si è fermato: chi aspettava una risposta non la aspetta più
+    state.knocks = [];
+    state.requests = [];
+    state.guests = [];
   });
   t.onEvent((e) => {
     const p = e.params as Record<string, unknown>;
@@ -133,8 +149,10 @@ export async function initSocial(): Promise<void> {
       if (step === 'pairing' && p.ok === true) state.accept.done = true;
     }
     if (e.method === 'invite.progress' && p.side === 'host') void loadInvites();
-    if (e.method === 'invite.request') state.requests.push(p as SocialStore['requests'][number]);
-    if (e.method === 'session.knock') state.knocks.push(p as SocialStore['knocks'][number]);
+    if (e.method === 'invite.request') addOnce(state.requests, 'requestId', [p as SocialStore['requests'][number]]);
+    if (e.method === 'invite.requestEnded') state.requests = state.requests.filter((r) => r.requestId !== p.requestId);
+    if (e.method === 'session.knock') addOnce(state.knocks, 'friendId', [p as SocialStore['knocks'][number]]);
+    if (e.method === 'session.knockEnded') state.knocks = state.knocks.filter((k) => k.friendId !== p.friendId);
     if (e.method === 'host.guests') {
       state.guests = (p.guests as SocialStore['guests']) ?? [];
       void loadGuestPerms();
@@ -147,9 +165,10 @@ export async function initSocial(): Promise<void> {
     if (e.method === 'hub.requests') {
       const r = p as unknown as HubRequests;
       state.friendRequests = { ...r, invites: r.invites ?? [] };
-      void loadHub();
+      // Le richieste sono appena arrivate: può essere cambiata solo la lista degli amici
+      void loadHubFriends();
     }
-    if (e.method === 'play.invite') state.playInvites.push(p as SocialStore['playInvites'][number]);
+    if (e.method === 'play.invite') addOnce(state.playInvites, 'friendId', [p as SocialStore['playInvites'][number]]);
   });
   await reload();
 }
@@ -178,15 +197,15 @@ export async function rename(name: string): Promise<void> {
   await loadProfile();
 }
 
+async function loadHubFriends(): Promise<void> {
+  if (state.hub.configured && state.profile.exists) state.hubFriends = await rpc<HubUser[]>('hub.friends').catch(() => state.hubFriends);
+}
+
 export async function loadHub(): Promise<void> {
   state.hub = await rpc<HubInfo>('hub.info');
   if (state.hub.configured && state.profile.exists) {
-    const [requests, friends] = await Promise.all([
-      rpc<HubRequests>('hub.requests').catch(() => state.friendRequests),
-      rpc<HubUser[]>('hub.friends').catch(() => state.hubFriends),
-    ]);
+    const [requests] = await Promise.all([rpc<HubRequests>('hub.requests').catch(() => state.friendRequests), loadHubFriends()]);
     state.friendRequests = { ...requests, invites: requests.invites ?? [] };
-    state.hubFriends = friends;
   }
 }
 
@@ -303,15 +322,15 @@ export async function acceptInvite(link: string): Promise<void> {
 export function acceptFinished(timeoutMs = 150_000): Promise<void> {
   return new Promise((resolve, reject) => {
     let stop: (() => void) | null = null;
-    const finish = (err?: string): void => {
+    const finish = (err?: string | Error): void => {
       stop?.();
       clearTimeout(timer);
       if (err === undefined) resolve();
-      else reject(new Error(err));
+      else reject(typeof err === 'string' ? new Error(err) : err);
     };
     const check = (): void => {
       const a = state.accept;
-      if (!a) return finish(i18n.global.t('accept.cancelled'));
+      if (!a) return finish(new Cancelled(i18n.global.t('accept.cancelled')));
       if (a.error) return finish(a.error);
       const failed = Object.entries(a.steps).find(([, ok]) => ok === false);
       if (failed) return finish(i18n.global.t(`accept.failed.${failed[0]}`));
@@ -349,6 +368,8 @@ export async function loadGuests(): Promise<void> {
 export const friendApi = {
   remove: (id: string) => rpc('friend.remove', { id }),
   block: (id: string) => rpc('friend.block', { id }),
+  /** «Invitalo a giocare»: avviso sul suo PC, adesso. */
+  notify: (id: string) => rpc('friend.notify', { id }),
   favorite: (id: string, favorite: boolean) => rpc('friend.favorite', { id, favorite }),
   join: (friendId: string) => rpc('session.join', { friendId }),
   kick: (id: string) => rpc('host.kick', { id }),

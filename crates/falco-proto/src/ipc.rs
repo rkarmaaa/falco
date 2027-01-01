@@ -71,6 +71,8 @@ pub mod methods {
     pub const APP_OPEN_LINK: &str = "app.openLink";
     pub const DEBUG_REPORT: &str = "debug.report";
     pub const HOST_RECOMMEND: &str = "host.recommend";
+    /// Richieste arrivate a finestra chiusa: `{ knocks, requests, playInvites }`.
+    pub const HOST_PENDING: &str = "host.pending";
     pub const HOST_APPLY_INPUTS: &str = "host.applyInputs";
 }
 
@@ -79,6 +81,8 @@ pub mod events {
     pub const CONFIG_CHANGED: &str = "config.changed";
     pub const INVITE_PROGRESS: &str = "invite.progress";
     pub const SESSION_KNOCK: &str = "session.knock";
+    /// Richiesta «bussa» chiusa (risposta, scaduta o annullata): `{ friendId }`.
+    pub const SESSION_KNOCK_ENDED: &str = "session.knockEnded";
     pub const SESSION_STATS: &str = "session.stats";
     pub const SESSION_ENDED: &str = "session.ended";
     /// Moonlight avviato: `{ host, name, pid, startedAt, permissions? }` (la UI incorpora la finestra).
@@ -89,6 +93,8 @@ pub mod events {
     pub const HOST_STATE: &str = "host.state";
     pub const PAIR_RESULT: &str = "pair.result";
     pub const INVITE_REQUEST: &str = "invite.request";
+    /// Richiesta di un invito a più usi chiusa: `{ requestId }`.
+    pub const INVITE_REQUEST_ENDED: &str = "invite.requestEnded";
     pub const HOST_GUESTS: &str = "host.guests";
     pub const PLAY_INVITE: &str = "play.invite";
     /// Richieste d'amicizia cambiate sul Hub: `{ incoming, outgoing }`.
@@ -238,6 +244,9 @@ pub struct StateSnapshot {
     /// Sessione da ospite in corso (stessi campi di `session.started`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<serde_json::Value>,
+    /// Versione nuova già trovata, da installare.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<String>,
 }
 
 #[cfg(test)]

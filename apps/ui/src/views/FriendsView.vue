@@ -19,9 +19,10 @@ const { t } = useI18n();
 const query = ref('');
 const selectedId = ref<string | null>(null);
 
+const all = computed(allFriends);
 const filtered = computed(() => {
   const q = query.value.trim().toLowerCase();
-  return allFriends().filter((f) => !q || f.name.toLowerCase().includes(q) || f.tag.toLowerCase().includes(q));
+  return all.value.filter((f) => !q || f.name.toLowerCase().includes(q) || f.tag.toLowerCase().includes(q));
 });
 const groups = computed(() => ({
   playing: filtered.value.filter((f) => f.state === 'playing'),
@@ -72,7 +73,7 @@ function enter(f: Friend): void {
       <FriendRequests :requests="social.friendRequests.incoming" />
     </section>
 
-    <EmptyState v-if="allFriends().length === 0" :title="$t('friends.emptyTitle')" :body="$t('friends.emptyBody')">
+    <EmptyState v-if="all.length === 0" :title="$t('friends.emptyTitle')" :body="$t('friends.emptyBody')">
       <UiButton variant="secondary" :size="48" @click="openModal('addFriend')">{{ $t('friends.emptyAction') }}</UiButton>
     </EmptyState>
 
@@ -82,6 +83,11 @@ function enter(f: Friend): void {
         <span class="sr-only">{{ $t('friends.search') }}</span>
         <input v-model="query" type="search" :placeholder="$t('friends.search')" />
       </label>
+
+      <p v-if="filtered.length === 0" class="none" role="status">
+        {{ $t('friends.noResults', { q: query.trim() }) }}
+        <UiButton variant="ghost" :size="32" @click="query = ''">{{ $t('friends.clearSearch') }}</UiButton>
+      </p>
 
       <section v-if="groups.playing.length" class="group">
         <h2 class="label">{{ $t('friends.groups.playing') }}</h2>
@@ -133,6 +139,14 @@ function enter(f: Friend): void {
     }
   }
 
+  .none {
+    @include message($text-2);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: $sp-2;
+  }
+
   .group {
     display: grid;
     gap: $section-gap;
@@ -152,7 +166,7 @@ function enter(f: Friend): void {
 
     .list {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr));
       gap: $section-gap;
       margin: 0;
       padding: 0;

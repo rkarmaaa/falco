@@ -19,6 +19,8 @@ pub enum NetError {
     TailscaleMissing,
     #[error("Tailscale non ha risposto in tempo")]
     Timeout,
+    #[error("Tailscale: {0}")]
+    Failed(String),
     #[error("risposta di Tailscale non valida: {0}")]
     BadOutput(String),
     #[error("errore di sistema: {0}")]

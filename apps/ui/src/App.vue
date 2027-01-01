@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // Guscio dell'app: barra in alto (sezioni), al centro il contenuto o lo stream,
 // in basso la barra delle azioni. A schermo intero resta solo lo stream e il pulsantino.
-import { computed, onMounted, ref, watch, watchEffect } from 'vue';
+import { computed, defineAsyncComponent, onMounted, ref, watch, watchEffect } from 'vue';
 import { onKeyStroke, useEventListener } from '@vueuse/core';
 import { useI18n } from 'vue-i18n';
 import TopBar, { type Section } from '@/components/TopBar.vue';
@@ -10,25 +10,27 @@ import StreamStage from '@/components/StreamStage.vue';
 import StreamPill from '@/components/StreamPill.vue';
 import ToastStack, { type Toast } from '@/components/ToastStack.vue';
 import CoreOffline from '@/components/CoreOffline.vue';
-import ShareStreamModal from '@/components/ShareStreamModal.vue';
-import AddFriendModal from '@/components/AddFriendModal.vue';
-import AcceptInviteModal from '@/components/AcceptInviteModal.vue';
-import DebugDialog from '@/components/DebugDialog.vue';
 import FriendsView from '@/views/FriendsView.vue';
-import HostView from '@/views/HostView.vue';
-import InvitesView from '@/views/InvitesView.vue';
-import SettingsView from '@/views/SettingsView.vue';
-import OnboardingView from '@/views/OnboardingView.vue';
 import { clearLastSession, core, initCore, joinFriend, leaveSession, reconnectSession } from '@/stores/core';
 import { findInviteLink, initSocial, previewInvite, social } from '@/stores/social';
 import { attempt, errors, initErrors } from '@/stores/errors';
-import { focusStream, keepStreamFocus, resetStage, setFullscreen, stage } from '@/stores/stage';
-import { closeModal, joinStream, openAccept, openLink, ui } from '@/stores/ui';
+import { focusStream, forgetStream, keepStreamFocus, resetStage, setFullscreen, stage } from '@/stores/stage';
+import { closeModal, exitSession, joinStream, openAccept, openLink, ui } from '@/stores/ui';
 import { setLocale } from '@/i18n';
 import { getTransport, isTauri, rpc } from '@/ipc';
 import { Radio } from 'lucide-vue-next';
 import UiButton from '@/components/UiButton.vue';
 import { useStreamOverlay } from '@/stores/overlay';
+
+// Caricate quando servono: all'apertura bastano gli amici
+const ShareStreamModal = defineAsyncComponent(() => import('@/components/ShareStreamModal.vue'));
+const AddFriendModal = defineAsyncComponent(() => import('@/components/AddFriendModal.vue'));
+const AcceptInviteModal = defineAsyncComponent(() => import('@/components/AcceptInviteModal.vue'));
+const DebugDialog = defineAsyncComponent(() => import('@/components/DebugDialog.vue'));
+const HostView = defineAsyncComponent(() => import('@/views/HostView.vue'));
+const InvitesView = defineAsyncComponent(() => import('@/views/InvitesView.vue'));
+const SettingsView = defineAsyncComponent(() => import('@/views/SettingsView.vue'));
+const OnboardingView = defineAsyncComponent(() => import('@/views/OnboardingView.vue'));
 
 const { t } = useI18n();
 const section = ref<Section>('friends');
@@ -36,7 +38,8 @@ const toast = ref<Toast | null>(null);
 const seenLinks = new Set<string>();
 
 const onboarding = computed(() => core.ready && core.connected && social.profileLoaded && !social.profile.exists);
-const inSession = computed(() => core.session.phase !== 'idle');
+// Durante un cambio di qualità il palco resta: lo stream nuovo arriva subito
+const inSession = computed(() => core.session.phase !== 'idle' || core.reconnecting);
 const onStage = computed(() => inSession.value && section.value === 'stream');
 watch(
   () => onStage.value && stage.embedded,
@@ -91,7 +94,7 @@ watch(
     }
     if (phase === 'idle' && prev !== 'idle') {
       // Cambio di qualità: la sessione si riapre subito, niente avviso né cambio di sezione
-      if (core.reconnecting) return;
+      if (core.reconnecting) return forgetStream();
       void resetStage();
       // L'host ha chiuso lo stream: si resta sulla scheda con la schermata di fine, senza errori
       if (core.lastSession?.reason === 'host-ended') {
@@ -166,7 +169,7 @@ onMounted(async () => {
     void listen<string>('ui://section', (e) => (section.value = e.payload as Section));
     void listen<string>('pill://action', (e) => {
       if (e.payload === 'exit') void setFullscreen(false);
-      if (e.payload === 'leave') void attempt(t('errors.context.leave'), () => leaveSession());
+      if (e.payload === 'leave') void attempt(t('errors.context.leave'), exitSession);
     });
     // Chiudere la finestra durante uno stream: prima si esce dalla sessione
     const { getCurrentWindow } = await import('@tauri-apps/api/window');
@@ -213,6 +216,7 @@ onMounted(async () => {
       <template v-else>
         <main class="content">
           <CoreOffline v-if="core.ready && !core.connected" />
+          <CoreOffline v-else-if="social.profile.waiting" keychain />
           <div class="view">
             <section v-if="section === 'stream' && !inSession && hostEnded" class="ended">
               <span class="icon"><Radio :size="28" :stroke-width="1.6" aria-hidden="true" /></span>
@@ -234,7 +238,7 @@ onMounted(async () => {
 
     <!-- Nel browser il pulsantino è simulato dentro la pagina -->
     <div v-if="stage.fullscreen && !isTauri()" class="pill-dev">
-      <StreamPill :name="core.session.host ?? ''" :stats="core.session.stats" @exit="setFullscreen(false)" @leave="leaveSession()" />
+      <StreamPill :name="core.session.host ?? ''" :stats="core.session.stats" @exit="setFullscreen(false)" @leave="exitSession()" />
     </div>
 
     <ShareStreamModal v-if="ui.modal === 'share'" @close="closeModal" />

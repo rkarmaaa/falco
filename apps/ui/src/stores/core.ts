@@ -1,6 +1,7 @@
 // Stato condiviso della UI, idratato da un unico state.snapshot all'avvio.
 import { reactive, readonly } from 'vue';
 import {
+  SESSION_FAILED,
   getTransport,
   rpc,
   type FaloConfig,
@@ -71,6 +72,18 @@ async function refresh(): Promise<void> {
   state.connected = true;
 }
 
+/** Solo impostazioni: lo snapshot completo interroga anche Tailscale. */
+async function refreshConfig(): Promise<void> {
+  state.config = (await rpc<{ config: FaloConfig }>('config.get')).config;
+}
+
+/** Stato di core e rete, senza toccare la sessione in corso. */
+async function refreshSnapshot(): Promise<void> {
+  const snapshot = await rpc<StateSnapshot>('state.snapshot');
+  state.snapshot = snapshot;
+  state.host = snapshot.host;
+}
+
 export async function initCore(): Promise<void> {
   const t = await getTransport();
   t.onConnection((ok) => {
@@ -81,12 +94,20 @@ export async function initCore(): Promise<void> {
     const p = e.params as Record<string, unknown>;
     switch (e.method) {
       case 'presence.changed': {
-        const self = p.self as Partial<StateSnapshot> | undefined;
-        if (self && state.snapshot) Object.assign(state.snapshot, self);
+        const self = p.self as (Partial<StateSnapshot> & { tailscale?: boolean }) | undefined;
+        if (!self) break;
+        // Collegamento alla rete cambiato: la pillola in alto lo mostra subito
+        if (self.tailscale) void refreshSnapshot().catch(() => {});
+        else if (state.snapshot) Object.assign(state.snapshot, self);
         break;
       }
       case 'config.changed':
-        void refresh();
+        void refreshConfig().catch(() => {});
+        // Importate o azzerate intere sezioni: può essere cambiato anche lo stato
+        if ('section' in p) void refreshSnapshot().catch(() => {});
+        break;
+      case 'update.available':
+        if (state.snapshot) state.snapshot.update = String(p.version);
         break;
       case 'host.state':
         state.host = p as unknown as HostState;
@@ -114,7 +135,10 @@ export async function initCore(): Promise<void> {
           latencyMs: typeof p.latencyMs === 'number' ? p.latencyMs : null,
           friendId: state.session.info?.friendId ?? null,
         };
-        state.session = idle();
+        // Cambio di qualità: il palco resta con nome e foto mentre la sessione si riapre
+        state.session = state.reconnecting
+          ? { ...idle(), host: state.session.host, friendId: state.session.info?.friendId ?? null }
+          : idle();
         break;
     }
   });
@@ -170,7 +194,15 @@ export function endLink(): void {
   if (state.session.phase === 'linking') state.session = idle();
 }
 
+/** Uno stream alla volta: un secondo «Entra» cancellerebbe dallo schermo quello in corso. */
+export function ensureFree(): void {
+  if (!['idle', 'linking'].includes(state.session.phase)) {
+    throw { code: SESSION_FAILED, message: 'sessione già attiva', data: { reason: 'already' } };
+  }
+}
+
 export async function joinFriend(friendId: string, name: string): Promise<void> {
+  ensureFree();
   const linked = state.session.linked && state.session.friendId === friendId;
   state.session = { ...idle(), phase: 'starting', host: name, friendId, linked };
   try {
@@ -194,6 +226,9 @@ export async function reconnectSession(): Promise<void> {
   try {
     await leaveSession();
     for (let i = 0; i < 50 && state.session.phase !== 'idle'; i++) await new Promise((r) => setTimeout(r, 100));
+    // Da qui è un ingresso normale: se non riesce si torna alla lista, non a un palco vuoto
+    state.lastSession = null;
+    state.reconnecting = false;
     await joinFriend(friendId, name);
   } finally {
     state.reconnecting = false;

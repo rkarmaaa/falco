@@ -37,7 +37,7 @@
     "cancel": "Annulla",
     "confirm": {
       "remove": "Rimuovere {name}? Non potrà più collegarsi e il suo dispositivo verrà dissociato.",
-      "block": "Bloccare {name}? Non lo vedrai più e non potrà contattarti. Lo puoi sbloccare dalle impostazioni."
+      "block": "Bloccare {name}? Non lo vedrai più e non potrà contattarti. Se cambi idea, mandagli un nuovo invito."
     },
     "groups": {
       "playing": "In gioco ora",
@@ -59,7 +59,10 @@
     "notConnected": "Non ancora collegato: invitalo",
     "invited": "Invitato",
     "inviteOne": "Invita",
-    "detailTitle": "Amico"
+    "detailTitle": "Amico",
+    "noResults": "Nessun amico corrisponde a «{q}».",
+    "clearSearch": "Cancella la ricerca",
+    "notified": "Invito mandato"
   },
   "host": {
     "title": "Ospita",
@@ -95,7 +98,9 @@
     "heroOff": "Condividi il tuo schermo",
     "heroStarting": "Avvio della condivisione…",
     "heroOnBody": "Nessuno collegato: invita qualcuno o aspetta che bussi. | Una persona collegata. | {n} persone collegate.",
-    "heroOffBody": "Gli amici potranno entrare e, di default, solo guardare. Decidi tu chi può usare tastiera, mouse e controller."
+    "heroOffBody": "Gli amici potranno entrare e, di default, solo guardare. Decidi tu chi può usare tastiera, mouse e controller.",
+    "confirmRemove": "Rimuovere {name}? Dovrà associarsi di nuovo per entrare.",
+    "keepDevice": "Annulla"
   },
   "invites": {
     "title": "Inviti",
@@ -194,7 +199,7 @@
       "enableUpnp": "Attiva UPnP sul router, oppure inoltra la porta UDP 41641 al PC host.",
       "unblockUdp": "Il traffico UDP sembra bloccato: controlla firewall o router, oppure prova un'altra rete.",
       "friendOffline": "L'amico non risponde: chiedigli di aprire Falco.",
-      "hostOff": "Attiva «Disponibile» per provare le porte dello streaming.",
+      "hostOff": "Premi «Condividi schermo» per provare le porte dello streaming.",
       "firewall": "Il firewall blocca lo streaming: consenti Falco nelle impostazioni del firewall.",
       "lowBandwidth": "Banda bassa: chiudi download e streaming in corso o abbassa la qualità.",
       "unstableLine": "Linea instabile: usa il cavo o avvicinati al router.",
@@ -209,12 +214,16 @@
       "networkLatency": "Rete lenta verso l'host: controlla che il percorso sia diretto e non via relay.",
       "hostLatency": "L'host impiega troppo a codificare: abbassa risoluzione o fps, o chiudi programmi pesanti sull'host.",
       "clientLatency": "Il tuo PC impiega troppo a mostrare i fotogrammi: usa lo schermo intero e tieni spento il V-Sync."
-    }
+    },
+    "wait": "Provo la rete, le porte e la linea verso gli amici: può durare fino a mezzo minuto."
   },
   "core": {
     "offlineTitle": "Non riesco a parlare con Falco.",
     "offlineWhy": "Il servizio in background sembra chiuso.",
-    "offlineFix": "Falco sta provando a riavviarlo da solo. Se l'avviso resta, chiudi e riapri Falco."
+    "offlineFix": "Falco sta provando a riavviarlo da solo. Se l'avviso resta, chiudi e riapri Falco.",
+    "keychainTitle": "Falco aspetta il portachiavi.",
+    "keychainWhy": "Il sistema chiede la password prima di dargli il tuo profilo, di solito dopo un aggiornamento.",
+    "keychainFix": "Cerca la richiesta, anche dietro le altre finestre, e premi «Consenti sempre»."
   },
   "errors": {
     "notImplemented": "Questa funzione arriva con la milestone {milestone}.",
@@ -227,7 +236,7 @@
     "unexpected": "Errore imprevisto dell'interfaccia",
     "generic": "Qualcosa non ha funzionato. Il motivo tecnico è: «{why}». Riprova; se succede ancora premi «Debug» e copia i dettagli.",
     "session": "La sessione non è partita. Motivo: «{why}». Controlla che l'host sia ancora disponibile e riprova.",
-    "hostNotReady": "L'host non è attivo. Il motore di streaming è spento. Attiva «Disponibile per gli amici» in Ospita e riprova.",
+    "hostNotReady": "Non stai condividendo. Il motore di streaming è spento. Premi «Condividi schermo» e riprova.",
     "config": "Impostazione non valida: «{key}». Il valore è fuori dai limiti. Valori ammessi: {allowed}.",
     "invalidParams": "Richiesta non valida. Falco ha ricevuto dati inattesi ({why}). Riprova; se succede ancora apri «Debug».",
     "unknownMethod": "Funzione non disponibile. Il servizio di Falco è di una versione diversa dalla finestra. Riavvia Falco.",
@@ -236,7 +245,8 @@
       "session_pair": "Associazione con l'host non riuscita. Motivo: «{why}». Controlla che l'host sia online e che il PIN sia giusto, poi riprova.",
       "session": "La sessione si è interrotta. Motivo: «{why}». Controlla la connessione e rientra; se succede spesso apri il Dottore di rete.",
       "update_install": "Aggiornamento non riuscito. Motivo: «{why}». Falco resta alla versione attuale: riprova da Impostazioni → Info.",
-      "invite_accept": "Invito non accettato. Motivo: «{why}». Chiedi un nuovo invito o riprova tra poco."
+      "invite_accept": "Invito non accettato. Motivo: «{why}». Chiedi un nuovo invito o riprova tra poco.",
+      "identity_load": "Non riesco a leggere il tuo profilo dal portachiavi. Motivo: “{why}”. Chiudi e riapri Falco; se il sistema chiede la password, premi «Consenti sempre»."
     },
     "context": {
       "permissions": "Cambiare i permessi di {name}",
@@ -257,7 +267,9 @@
       "device": "Gestire il dispositivo",
       "joinLink": "Aprire il link di stream",
       "invite": "Invitare {name}",
-      "quality": "Cambiare la qualità dello stream"
+      "quality": "Cambiare la qualità dello stream",
+      "friend": "Modificare {name}",
+      "notify": "Invitare {name} a giocare"
     }
   },
   "ping": {
@@ -391,7 +403,7 @@
     "networkError": "Preparare la rete"
   },
   "perms": {
-    "title": "Permessi",
+    "title": "Cosa può fare sul tuo PC",
     "autoJoin": "Entra senza chiedere",
     "keyboard": "Tastiera",
     "mouse": "Mouse",
@@ -414,7 +426,8 @@
     "declined": "{name} ha rifiutato la richiesta. Non è il momento giusto. Riprova più tardi.",
     "unknown": "{name} non ti riconosce come amico. L'amicizia potrebbe essere stata rimossa. Chiedigli un nuovo invito.",
     "offline": "Non riesco a raggiungere {name}. Il suo Falco o Tailscale sembra spento. Chiedigli di aprire Falco.",
-    "unrecognized": "{name} non riconosce più il tuo PC (è cambiato il collegamento a Tailscale di uno dei due). Falco prova a sistemarlo da solo; se non basta, chiedigli un nuovo invito."
+    "unrecognized": "{name} non riconosce più il tuo PC (è cambiato il collegamento a Tailscale di uno dei due). Falco prova a sistemarlo da solo; se non basta, chiedigli un nuovo invito.",
+    "already": "Sei già in uno stream. Falco ne apre uno alla volta. Esci da quello e poi entra da {name}."
   },
   "cfg": {
     "general": {
@@ -519,7 +532,8 @@
     "installVersion": "Aggiorna a {version}",
     "installing": "Aggiornamento in corso…",
     "upToDate": "Falco {version} è aggiornato.",
-    "disabled": "Gli aggiornamenti automatici si attivano quando esce la prima versione su GitHub."
+    "disabled": "Gli aggiornamenti automatici si attivano quando esce la prima versione su GitHub.",
+    "checking": "Controllo…"
   },
   "debug": {
     "title": "Dettagli dell'errore",
@@ -551,7 +565,9 @@
     "coreOffline": "Servizio fermo",
     "netReady": "Rete pronta",
     "netLogin": "Accedi alla rete",
-    "netSetup": "Rete da configurare"
+    "netSetup": "Rete da configurare",
+    "openNetwork": "{state}. Apri le impostazioni di rete",
+    "updateReady": "Aggiornamento disponibile"
   },
   "me": {
     "sharing": "In condivisione",
@@ -566,11 +582,13 @@
     "idle": "Condividi lo schermo per far entrare gli amici, o entra da chi sta giocando",
     "stop": "Interrompi",
     "share": "Condividi",
-    "start": "Avvia",
-    "on": "Attivo",
+    "start": "Condividi schermo",
     "stopHint": "Clic per fermare la condivisione",
-    "startingShort": "Avvio…",
-    "macHostSoon": "Su Mac per ora puoi guardare e giocare dagli amici: condividere arriverà presto."
+    "macHostSoon": "Su Mac per ora puoi guardare e giocare dagli amici: condividere arriverà presto.",
+    "cancelStart": "Annulla avvio",
+    "stopConfirm": "Interrompere la condivisione?",
+    "stopWarn": "{n} persona collegata verrà scollegata. | {n} persona collegata verrà scollegata. | {n} persone collegate verranno scollegate.",
+    "keep": "Continua a condividere"
   },
   "guests": {
     "label": "Persone collegate",
@@ -745,7 +763,8 @@
     "uses": "Persone",
     "options": "Cambia opzioni",
     "clipboard": "Hai copiato un link di stream.",
-    "watch": "Guarda"
+    "watch": "Guarda",
+    "summary": "Chi entra: {role} · valido {validity} · {n} persona | Chi entra: {role} · valido {validity} · {n} persona | Chi entra: {role} · valido {validity} · {n} persone"
   },
   "addFriend": {
     "title": "Aggiungi amico",

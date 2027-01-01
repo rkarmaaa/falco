@@ -2,13 +2,13 @@
 // Scheda dell'amico in un popup: foto e dati a sinistra, poi azioni, permessi e dispositivi
 import { computed, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { Ban, Monitor, Play, Send, Star, Trash2 } from 'lucide-vue-next';
+import { Ban, Check, Monitor, Play, Send, Star, Trash2 } from 'lucide-vue-next';
 import UiModal from './UiModal.vue';
 import UiAvatar from './UiAvatar.vue';
 import UiButton from './UiButton.vue';
 import PermissionEditor from './PermissionEditor.vue';
-import { rpc } from '@/ipc';
 import { friendApi } from '@/stores/social';
+import { attempt } from '@/stores/errors';
 import type { Friend } from '@/ipc';
 
 const props = defineProps<{ friend: Friend }>();
@@ -19,11 +19,28 @@ const ring = computed(() =>
   props.friend.state === 'playing' ? 'playing' : props.friend.state === 'busy' ? 'busy' : props.friend.state === 'online' ? 'online' : 'offline',
 );
 
+const busy = ref(false);
 async function act(): Promise<void> {
-  if (confirm.value === 'remove') await friendApi.remove(props.friend.id);
-  if (confirm.value === 'block') await friendApi.block(props.friend.id);
+  const run = confirm.value === 'block' ? friendApi.block : friendApi.remove;
+  busy.value = true;
+  const ok = await attempt(t('errors.context.friend', { name: props.friend.name }), () => run(props.friend.id).then(() => true));
+  busy.value = false;
   confirm.value = null;
-  emit('close');
+  if (ok) emit('close');
+}
+
+function favorite(): void {
+  void attempt(t('errors.context.friend', { name: props.friend.name }), () => friendApi.favorite(props.friend.id, !props.friend.favorite));
+}
+
+// «Invitalo a giocare»: conferma che l'avviso è partito, o perché no
+const notify = ref<'idle' | 'sending' | 'sent'>('idle');
+async function invitePlay(): Promise<void> {
+  const { id, name } = props.friend;
+  notify.value = 'sending';
+  const ok = await attempt(t('errors.context.notify', { name }), () => friendApi.notify(id).then(() => true), { name });
+  notify.value = ok ? 'sent' : 'idle';
+  if (ok) setTimeout(() => (notify.value = 'idle'), 4000);
 }
 </script>
 
@@ -47,9 +64,10 @@ async function act(): Promise<void> {
         <Play :size="18" :stroke-width="1.75" aria-hidden="true" />
         {{ t('friends.join') }}
       </UiButton>
-      <UiButton v-if="!friend.canJoin && friend.state !== 'offline'" variant="secondary" @click="rpc('friend.notify', { id: friend.id })">
-        <Send :size="16" :stroke-width="1.75" aria-hidden="true" />
-        {{ t('friends.invitePlay') }}
+      <UiButton v-if="!friend.canJoin && friend.state !== 'offline'" variant="secondary" :disabled="notify !== 'idle'" @click="invitePlay">
+        <Check v-if="notify === 'sent'" :size="16" :stroke-width="1.75" aria-hidden="true" />
+        <Send v-else :size="16" :stroke-width="1.75" aria-hidden="true" />
+        {{ notify === 'sent' ? t('friends.notified') : t('friends.invitePlay') }}
       </UiButton>
     </div>
 
@@ -69,13 +87,13 @@ async function act(): Promise<void> {
     <div v-if="confirm" class="confirm" role="alert">
       <p>{{ t(`friends.confirm.${confirm}`, { name: friend.name }) }}</p>
       <div class="row">
-        <UiButton variant="danger" :size="32" @click="act">{{ t(`friends.${confirm}`) }}</UiButton>
+        <UiButton variant="danger" :size="32" :disabled="busy" @click="act">{{ t(`friends.${confirm}`) }}</UiButton>
         <UiButton variant="ghost" :size="32" @click="confirm = null">{{ t('friends.cancel') }}</UiButton>
       </div>
     </div>
 
     <template #actions>
-      <UiButton variant="ghost" :size="32" @click="friendApi.favorite(friend.id, !friend.favorite)">
+      <UiButton variant="ghost" :size="32" @click="favorite">
         <Star :size="16" :stroke-width="1.75" aria-hidden="true" />
         {{ friend.favorite ? t('friends.unfavorite') : t('friends.makeFavorite') }}
       </UiButton>

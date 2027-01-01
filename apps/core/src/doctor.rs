@@ -194,16 +194,16 @@ fn collect(pkt: &[u8], sent: &[Duration; 200], start: Instant, rtts: &mut Vec<f6
 pub async fn run(shared: &Shared) -> Vec<Check> {
     let (ts, warn_exit, me, friends) = {
         let c = shared.lock().await;
-        let friends: Vec<(String, Option<String>, bool)> = social::friend_views(&c)
-            .into_iter()
-            .map(|f| {
-                (
-                    f.name,
-                    c.live.get(&f.id).and_then(|l| l.address.clone()),
-                    f.state != FriendLiveState::Offline,
-                )
-            })
-            .collect();
+        let friends: Vec<(String, Option<String>, bool)> =
+            c.db.friends()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| {
+                    let live = c.live.get(&f.id);
+                    let online = social::live_state(&f, live) != FriendLiveState::Offline;
+                    (f.name, live.and_then(|l| l.address.clone()), online)
+                })
+                .collect();
         (
             c.net.clone(),
             c.config.config().network.warn_exit_node,

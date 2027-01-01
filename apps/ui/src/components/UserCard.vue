@@ -144,7 +144,7 @@ function pick(s: Status): void {
 
           .dot {
             box-shadow: 0 0 8px $live-glow;
-            animation: breathe 2.4s $ease infinite;
+            animation: breathe 2.4s $ease 4;
           }
         }
 

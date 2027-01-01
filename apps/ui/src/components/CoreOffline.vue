@@ -1,12 +1,19 @@
 <script setup lang="ts">
 // Errore in tre parti (§13): cosa, perché, cosa fare
 import { CircleAlert } from 'lucide-vue-next';
+
+/** Il core c'è ma aspetta il portachiavi. */
+defineProps<{ keychain?: boolean }>();
 </script>
 
 <template>
   <div class="offline" role="alert">
     <CircleAlert class="icon" :size="18" :stroke-width="1.75" aria-hidden="true" />
-    <p>
+    <p v-if="keychain">
+      <strong>{{ $t('core.keychainTitle') }}</strong>
+      {{ $t('core.keychainWhy') }} {{ $t('core.keychainFix') }}
+    </p>
+    <p v-else>
       <strong>{{ $t('core.offlineTitle') }}</strong>
       {{ $t('core.offlineWhy') }} {{ $t('core.offlineFix') }}
     </p>

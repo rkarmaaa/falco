@@ -34,6 +34,26 @@ pub struct Host {
     /// Sunshine filtra gli input per ospite (patch di Falco): dispositivi sempre accesi nel
     /// motore, permessi applicati al volo senza riavvio.
     pub per_client: bool,
+    /// Cambia a ogni avvio e a ogni arresto: un avvio superato se ne accorge e si ferma.
+    pub epoch: u64,
+}
+
+/// Le credenziali salvate da Sunshine sono già queste? Il file contiene
+/// `SHA-256(password + salt)` in esadecimale. Nel dubbio si risponde di no e si riscrivono.
+fn credentials_match(file: &Path, user: &str, password: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let Some(v) =
+        std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    else {
+        return false;
+    };
+    let (Some(u), Some(salt), Some(hash)) =
+        (v["username"].as_str(), v["salt"].as_str(), v["password"].as_str())
+    else {
+        return false;
+    };
+    let digest = Sha256::digest(format!("{password}{salt}").as_bytes());
+    u == user && hash.eq_ignore_ascii_case(&data_encoding::HEXLOWER.encode(&digest))
 }
 
 /// Cartella dei dati di Sunshine, creata se manca, con un percorso solo ASCII: Sunshine non
@@ -92,7 +112,23 @@ impl Host {
             dir: engine_dir(&data_dir.join("sunshine")),
             inputs: sunshine::Inputs::default(),
             per_client: false,
+            epoch: 0,
         }
+    }
+
+    /// Inizio di un avvio: «in avvio» subito, e il numero con cui riconoscerlo.
+    pub fn begin(&mut self) -> u64 {
+        self.epoch += 1;
+        self.state = HostState::Starting;
+        self.epoch
+    }
+
+    pub fn gpu_known(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    pub fn set_gpu(&mut self, gpu: Option<GpuVendor>) {
+        self.gpu = gpu;
     }
 
     /// API solo quando Sunshine è pronto.
@@ -170,7 +206,7 @@ impl Host {
         if TcpListener::bind(("0.0.0.0", s.base_port)).is_err() {
             bail!("la porta {} è già usata da un altro programma", s.base_port);
         }
-        let gpu = *self.gpu.get_or_insert_with(sunshine::detect_gpu);
+        let gpu = self.gpu.unwrap_or(GpuVendor::Unknown);
         std::fs::create_dir_all(&self.dir)?;
         std::fs::write(s.conf_path(), sunshine::generate_conf(&s, gpu, Platform::current()))?;
         if !s.apps_path().exists() {
@@ -183,16 +219,19 @@ impl Host {
         let creds = [conf.clone(), "--creds".into(), API_USER.into(), password.clone()];
         // Sunshine esce con 0 anche quando non applica la configurazione: conta il file scritto
         let cred_file = self.dir.join("credentials.json");
-        let run = command(&bin, &creds, Priority::Normal).output();
-        let out = tokio::time::timeout(std::time::Duration::from_secs(20), run).await;
-        if !cred_file.exists() {
-            let text = match &out {
+        // Già scritte da un avvio precedente: si risparmia un avvio intero di Sunshine
+        let mut text = String::new();
+        if !credentials_match(&cred_file, API_USER, &password) {
+            let run = command(&bin, &creds, Priority::Normal).output();
+            text = match tokio::time::timeout(std::time::Duration::from_secs(20), run).await {
                 Ok(Ok(o)) => {
                     String::from_utf8_lossy(&o.stdout).into_owned()
                         + &String::from_utf8_lossy(&o.stderr)
                 }
                 _ => "nessuna risposta in 20 s".into(),
             };
+        }
+        if !cred_file.exists() {
             let _ = std::fs::write(self.dir.join("console.log"), &text);
             let last = text
                 .lines()
@@ -282,6 +321,7 @@ impl Host {
             let _ = c.kill().await;
         }
         self.api = None;
+        self.epoch += 1;
         self.state = HostState::Stopped;
     }
 }
@@ -322,10 +362,27 @@ async fn stop_stale_engine(bin: &Path, conf: &Path) -> bool {
     killed
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn saved_credentials_are_recognized() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("credentials.json");
+        assert!(!credentials_match(&file, "falco", "abc"), "file assente");
+        // SHA-256 di «abc» (password «ab», salt «c»), maiuscolo come lo scrive Sunshine
+        let hash = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+        let json = serde_json::json!({ "username": "falco", "salt": "c", "password": hash });
+        std::fs::write(&file, json.to_string()).unwrap();
+        assert!(credentials_match(&file, "falco", "ab"));
+        assert!(!credentials_match(&file, "falco", "altra"));
+        assert!(!credentials_match(&file, "altro", "ab"));
+        std::fs::write(&file, "rotto").unwrap();
+        assert!(!credentials_match(&file, "falco", "ab"));
+    }
+
+    #[cfg(windows)]
     #[test]
     fn accented_dir_gets_ascii_path() {
         let base = tempfile::tempdir().unwrap();

@@ -1,8 +1,8 @@
 name: Release
 
 # Un tag beta-X.Y.Z o vX.Y.Z costruisce l'installer Windows con il Sunshine di Falco, lo firma per
-# l'updater, pubblica la release e poi ci aggiunge il pacchetto Mac (macos.yml).
-# Avviato a mano costruisce solo l'installer, come prova: non pubblica nulla.
+# l'updater e pubblica la release. Il pacchetto Mac (macos.yml) si costruisce intanto e si aggiunge.
+# Avviato a mano costruisce soltanto, come prova: non pubblica nulla.
 on:
   push:
     tags: ["v*", "beta-*"]
@@ -15,6 +15,7 @@ jobs:
   sunshine:
     name: Sunshine di Falco
     runs-on: windows-2022
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -56,6 +57,7 @@ jobs:
     name: Pacchetto · windows-x64
     needs: sunshine
     runs-on: windows-2022
+    timeout-minutes: 60
     env:
       # Chiave minisign dell'updater (segreti del repository, ADR 0008)
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -138,11 +140,23 @@ jobs:
           # «latest»: l'updater legge releases/latest/download/latest.json
           gh release create "$tag" dist/* --verify-tag --latest --title "$title" --notes-file notes.md
 
+  # Insieme a Windows, non dopo. Se il Mac non riesce, Windows esce lo stesso
   mac:
-    needs: publish
     uses: ./.github/workflows/macos.yml
-    with:
-      tag: ${{ github.ref_name }}
-      # I Mac ARM di GitHub restano spesso in coda fino all'annullamento
-      runner: macos-15-intel
     secrets: inherit
+
+  publish-mac:
+    name: Pubblicazione · Mac
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [publish, mac]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-mac.sh "$GITHUB_REF_NAME" dist

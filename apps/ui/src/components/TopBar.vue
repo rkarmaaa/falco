@@ -6,6 +6,7 @@ import { useI18n } from 'vue-i18n';
 import { Minus, Square, X } from 'lucide-vue-next';
 import logo from '@/assets/falco-256.png';
 import { core } from '@/stores/core';
+import { showSettings } from '@/stores/ui';
 import { isTauri } from '@/ipc';
 
 export type Section = 'stream' | 'friends' | 'host' | 'invites' | 'settings';
@@ -21,6 +22,7 @@ const tabs = computed(() =>
     id,
     badge: (id === 'invites' ? props.requests : id === 'friends' ? props.friendRequests : 0) || null,
     live: id === 'host' && core.host.state === 'ready',
+    update: id === 'settings' && !!core.snapshot?.update,
   })),
 );
 const inSession = computed(() => core.session.phase !== 'idle');
@@ -31,6 +33,17 @@ const net = computed(() => {
   if (ts === 'needsLogin') return { level: 'warn', text: t('top.netLogin') };
   return { level: 'warn', text: t('top.netSetup') };
 });
+
+function openNetwork(): void {
+  showSettings('network');
+  model.value = 'settings';
+}
+
+/** Con un aggiornamento pronto, Impostazioni si apre dove lo si installa. */
+function openTab(id: Section, update: boolean): void {
+  if (update && model.value !== 'settings') showSettings('about');
+  model.value = id;
+}
 
 async function win() {
   const { getCurrentWindow } = await import('@tauri-apps/api/window');
@@ -65,19 +78,20 @@ async function win() {
         class="tab"
         :class="{ active: model === tab.id }"
         :aria-current="model === tab.id ? 'page' : undefined"
-        @click="model = tab.id"
+        @click="openTab(tab.id, tab.update)"
       >
         <span v-if="tab.live" class="live" :title="t('me.sharing')" aria-hidden="true" />
         {{ t(`nav.${tab.id}`) }}
         <span v-if="tab.badge" class="badge">{{ tab.badge }}</span>
+        <span v-if="tab.update" class="update" role="img" :title="t('top.updateReady')" :aria-label="t('top.updateReady')" />
       </button>
     </nav>
 
     <div class="right" :class="{ flush: showControls }" data-tauri-drag-region>
-      <span class="net" :class="net.level" :title="net.text" role="status">
+      <button type="button" class="net" :class="net.level" :title="t('top.openNetwork', { state: net.text })" @click="openNetwork">
         <span class="dot" aria-hidden="true" />
-        <span class="text">{{ net.text }}</span>
-      </span>
+        <span class="text" role="status">{{ net.text }}</span>
+      </button>
       <div v-if="showControls" class="controls">
         <button type="button" class="control" :aria-label="t('app.minimize')" @click="win().then((w) => w.minimize())">
           <Minus :size="14" :stroke-width="1.75" />
@@ -102,7 +116,6 @@ async function win() {
   padding-left: $sp-4;
   border-bottom: 1px solid $line;
   background: rgba(9, 10, 18, 0.7);
-  backdrop-filter: blur(16px);
   transition:
     background $t-panel $ease,
     opacity $t-panel $ease;
@@ -185,8 +198,8 @@ async function win() {
           height: 7px;
           border-radius: $r-pill;
           background: $live;
-          box-shadow: 0 0 0 0 $live-glow;
-          animation: pulse 1.8s $ease infinite;
+          // Pochi battiti all'inizio, poi fermo: un'animazione continua tiene sveglia la GPU
+          animation: pulse 1.8s $ease 4;
         }
       }
 
@@ -196,6 +209,13 @@ async function win() {
         border-radius: $r-pill;
         background: $live;
         box-shadow: 0 0 8px $live-glow;
+      }
+
+      .update {
+        width: 8px;
+        height: 8px;
+        border-radius: $r-pill;
+        background: $accent-500;
       }
 
       .badge {
@@ -229,10 +249,15 @@ async function win() {
     }
 
     .net {
+      @include reset-button;
+      @include focus-ring;
       display: flex;
       align-items: center;
       gap: 6px;
       min-width: 0;
+      height: 28px;
+      padding: 0 $sp-2;
+      border-radius: $r-button;
       font-size: 12px;
       color: $text-3;
       white-space: nowrap;
@@ -248,6 +273,11 @@ async function win() {
       .text {
         overflow: hidden;
         text-overflow: ellipsis;
+      }
+
+      &:hover {
+        background: $bg-3;
+        color: $text-1;
       }
 
       &.warn .dot {
@@ -299,8 +329,9 @@ async function win() {
 }
 
 @keyframes pulse {
-  70% {
-    box-shadow: 0 0 0 6px transparent;
+  50% {
+    opacity: 0.35;
+    transform: scale(0.8);
   }
 }
 </style>

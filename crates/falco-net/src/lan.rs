@@ -30,6 +30,16 @@ pub fn lan_ips() -> Vec<IpAddr> {
         .collect()
 }
 
+/// Indirizzi di tutte le interfacce, ordinati: se non cambiano, non è cambiata nemmeno la rete.
+/// Una lettura del sistema, molto più leggera di un processo `tailscale status`.
+pub fn interface_ips() -> Vec<IpAddr> {
+    let mut ips: Vec<IpAddr> =
+        if_addrs::get_if_addrs().unwrap_or_default().into_iter().map(|i| i.ip()).collect();
+    ips.sort();
+    ips.dedup();
+    ips
+}
+
 pub fn is_private(v4: Ipv4Addr) -> bool {
     v4.is_private() && !v4.is_link_local()
 }

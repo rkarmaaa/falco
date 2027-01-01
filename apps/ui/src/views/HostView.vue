@@ -2,6 +2,7 @@
 // Ospita: condividi lo schermo, scegli la qualità, gestisci chi è collegato e i dispositivi associati.
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { useDocumentVisibility } from '@vueuse/core';
 import { Gamepad2, Keyboard, Monitor, Mouse } from 'lucide-vue-next';
 import UiButton from '@/components/UiButton.vue';
 import UiField from '@/components/UiField.vue';
@@ -15,6 +16,8 @@ import UiPage from '@/components/UiPage.vue';
 
 const { t } = useI18n();
 const ready = computed(() => core.host.state === 'ready');
+const visibility = useDocumentVisibility();
+const removing = ref<string | null>(null);
 
 const pairings = ref<PendingPairing[]>([]);
 const clients = ref<PairedClient[]>([]);
@@ -26,12 +29,18 @@ async function load(): Promise<void> {
   [pairings.value, clients.value] = await Promise.all([hostApi.pairings(), hostApi.clients()]);
 }
 
-// Le richieste di associazione si aggiornano solo con la finestra aperta su Ospita
+async function unpair(uuid: string): Promise<void> {
+  removing.value = null;
+  await attempt(t('errors.context.device'), () => hostApi.unpair(uuid).then(load));
+}
+
+// Le richieste di associazione si aggiornano solo con questa pagina davvero visibile
 let timer: ReturnType<typeof setInterval> | undefined;
 watch(
-  ready,
-  (r) => {
+  () => [ready.value, visibility.value === 'visible'] as const,
+  ([r, visible]) => {
     clearInterval(timer);
+    if (r && !visible) return;
     if (r) {
       void attempt(t('errors.context.hostLists'), () => Promise.all([load(), loadGuests()]));
       timer = setInterval(() => void load().catch(() => {}), 3000);
@@ -72,8 +81,6 @@ function toggle(id: string, name: string, d: Device): void {
     <p v-if="core.host.state === 'error'" class="host-error" role="alert">
       {{ t('host.state.error') }}<template v-if="core.host.message"> · {{ core.host.message }}</template>
     </p>
-
-    <ShareSettings />
 
     <template v-if="ready">
       <section class="block">
@@ -120,6 +127,12 @@ function toggle(id: string, name: string, d: Device): void {
         </ul>
       </section>
 
+    </template>
+
+    <!-- Mentre si condivide contano prima le persone, poi la qualità -->
+    <ShareSettings />
+
+    <template v-if="ready">
       <section class="block">
         <h2>{{ t('host.devices') }}</h2>
         <p v-if="clients.length === 0" class="muted">{{ t('host.noDevices') }}</p>
@@ -128,10 +141,14 @@ function toggle(id: string, name: string, d: Device): void {
             <Monitor :size="18" :stroke-width="1.8" class="dim" aria-hidden="true" />
             <div class="who">
               <span class="name">{{ c.name }}</span>
-              <span class="meta">{{ c.enabled ? t('host.enabled') : t('host.blocked') }}</span>
+              <span class="meta">{{ removing === c.uuid ? t('host.confirmRemove', { name: c.name }) : c.enabled ? t('host.enabled') : t('host.blocked') }}</span>
             </div>
             <div class="row">
-              <UiButton variant="danger" :size="32" @click="attempt(t('errors.context.device'), () => hostApi.unpair(c.uuid).then(load))">{{ t('host.remove') }}</UiButton>
+              <template v-if="removing === c.uuid">
+                <UiButton variant="danger" :size="32" @click="unpair(c.uuid)">{{ t('host.remove') }}</UiButton>
+                <UiButton variant="ghost" :size="32" @click="removing = null">{{ t('host.keepDevice') }}</UiButton>
+              </template>
+              <UiButton v-else variant="ghost" :size="32" @click="removing = c.uuid">{{ t('host.remove') }}</UiButton>
             </div>
           </li>
         </ul>

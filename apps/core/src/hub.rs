@@ -2,8 +2,9 @@
 //! Falco senza account. L'handshake e il pairing restano quelli degli inviti (§6).
 
 use std::collections::HashSet;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use falco_net::NetworkProvider;
@@ -30,6 +31,18 @@ static POKE: Notify = Notify::const_new();
 static AUTO_JOINED: AtomicBool = AtomicBool::new(false);
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Una sola connessione tenuta aperta tra un giro e l'altro: niente handshake TLS ogni 20 s.
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(TIMEOUT))
+        .http_status_as_error(false)
+        .max_idle_age(Duration::from_secs(90))
+        .build()
+        .new_agent()
+});
+/// Il servizio di rete incluso è già stato confrontato con quello installato.
+static DAEMON_CHECKED: AtomicBool = AtomicBool::new(false);
 
 /// Sito pubblico e repository, per i pulsanti delle Impostazioni.
 pub const SITE_URL: &str = "https://falcoapp.pages.dev";
@@ -67,11 +80,7 @@ fn call<T: DeserializeOwned>(
     body: Option<&Value>,
 ) -> anyhow::Result<T> {
     let bytes = body.map(serde_json::to_vec).transpose()?.unwrap_or_default();
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(TIMEOUT))
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
+    let agent = &*AGENT;
     let url = format!("{base}{path}");
     let headers = fpp::sign_request(me, method, path, now(), &bytes);
     let mut resp = match method {
@@ -311,7 +320,11 @@ pub async fn join_network(core: &Shared) -> anyhow::Result<()> {
     if ts.is_falco_daemon() && !user.is_empty() {
         args.extend(["--operator", &user]);
     }
-    ts.run(&args).await.context("collegamento alla rete Falco non riuscito")?;
+    // Il motivo arriva all'utente e nei log: la chiave monouso no
+    ts.run_checked(&args, Duration::from_secs(45))
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string().replace(key.auth_key.as_str(), "***")))
+        .context("collegamento alla rete Falco non riuscito")?;
     let c = core.lock().await;
     c.poke.notify_one();
     c.emit(events::PRESENCE_CHANGED, json!({ "self": { "tailscale": true } }));
@@ -346,7 +359,7 @@ async fn switch_to_profile(ts: &falco_net::tailscale::Tailscale, hostname: &str)
     let Ok(out) = ts.run(&["switch", "--list", "--json"]).await else { return false };
     let profiles: Vec<TsProfile> = serde_json::from_slice(&out).unwrap_or_default();
     let Some(p) = falco_profile(&profiles, hostname) else { return false };
-    if let Err(e) = ts.run(&["switch", &p.id]).await {
+    if let Err(e) = ts.run_checked(&["switch", &p.id], Duration::from_secs(20)).await {
         tracing::warn!("profilo Tailscale {} non attivato: {e:#}", p.account);
         return false;
     }
@@ -396,8 +409,14 @@ async fn ensure_network(core: &Shared) {
         }
         c.net.clone()
     };
-    if ts.installed() && !(ts.is_falco_daemon() && crate::platform::daemon_outdated().await) {
-        return;
+    if ts.installed() {
+        if !ts.is_falco_daemon() || DAEMON_CHECKED.load(Ordering::Relaxed) {
+            return;
+        }
+        if !crate::platform::daemon_outdated().await {
+            DAEMON_CHECKED.store(true, Ordering::Relaxed);
+            return;
+        }
     }
     if let Err(e) = install_network(core).await {
         tracing::warn!("rete non preparata: {e:#}");
@@ -406,9 +425,10 @@ async fn ensure_network(core: &Shared) {
 }
 
 /// Rete Falco scelta, profilo pronto e Tailscale installato ma senza login: si collega da solo.
-async fn auto_join(core: &Shared) {
+/// Vero se Tailscale è già collegato: per un po' non serve richiederlo.
+async fn auto_join(core: &Shared) -> bool {
     if AUTO_JOINED.load(Ordering::Relaxed) {
-        return;
+        return false;
     }
     let (ts, wanted) = {
         let c = core.lock().await;
@@ -416,10 +436,11 @@ async fn auto_join(core: &Shared) {
         (c.net.clone(), wanted)
     };
     if !wanted || !ts.installed() {
-        return;
+        return false;
     }
-    if !ts.status().await.is_ok_and(|n| n.state == TailscaleState::NeedsLogin) {
-        return;
+    match ts.status().await.map(|n| n.state) {
+        Ok(TailscaleState::NeedsLogin) => {}
+        other => return matches!(other, Ok(TailscaleState::Running)),
     }
     AUTO_JOINED.store(true, Ordering::Relaxed);
     if let Err(e) = join_network(core).await {
@@ -427,16 +448,29 @@ async fn auto_join(core: &Shared) {
         core.lock().await.errors.push("net.joinFalco", None, &format!("{e:#}"), None);
         AUTO_JOINED.store(false, Ordering::Relaxed);
     }
+    false
 }
 
-/// Ciclo delle richieste: 20 s a finestra aperta, 2 minuti in tray. Notifica le nuove.
+/// Con Tailscale collegato, ogni quanto controllare che lo sia ancora (ogni volta è un processo).
+const CONNECTED_RECHECK: Duration = Duration::from_secs(600);
+
+/// Ciclo delle richieste: 20 s a finestra aperta, 2 minuti in tray. Notifica le nuove. Fermo
+/// durante lo streaming, salvo quando qualcosa lo sveglia.
 pub async fn run(core: Shared) {
     let mut seen: Option<HashSet<String>> = None;
     let mut seen_invites: Option<HashSet<String>> = None;
     let mut last = Requests::default();
+    let mut connected: Option<Instant> = None;
+    let mut poked = true;
     loop {
+        if !poked && core.lock().await.streaming {
+            poked = tokio::time::timeout(Duration::from_secs(60), POKE.notified()).await.is_ok();
+            continue;
+        }
         ensure_network(&core).await;
-        auto_join(&core).await;
+        if poked || connected.is_none_or(|t| t.elapsed() >= CONNECTED_RECHECK) {
+            connected = auto_join(&core).await.then(Instant::now);
+        }
         if ctx(&core).await.is_ok() {
             match requests(&core).await {
                 Ok(r) => {
@@ -472,7 +506,7 @@ pub async fn run(core: Shared) {
         }
         let open = core.lock().await.ui_clients > 0;
         let wait = Duration::from_secs(if open { 20 } else { 120 });
-        let _ = tokio::time::timeout(wait, POKE.notified()).await;
+        poked = tokio::time::timeout(wait, POKE.notified()).await.is_ok();
     }
 }
 

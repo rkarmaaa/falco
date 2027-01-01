@@ -128,6 +128,20 @@ pub struct Db {
     conn: Connection,
 }
 
+fn friend_row(r: &rusqlite::Row<'_>) -> Result<FriendRow, DbError> {
+    Ok(FriendRow {
+        id: r.get(0)?,
+        tag: r.get(1)?,
+        name: r.get(2)?,
+        avatar_hash: r.get(3)?,
+        accent: r.get(4)?,
+        state: FriendState::parse(&r.get::<_, String>(5)?),
+        favorite: r.get(6)?,
+        added_at: r.get(7)?,
+        last_seen: r.get(8)?,
+    })
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self, DbError> {
         if let Some(dir) = path.parent() {
@@ -157,12 +171,14 @@ impl Db {
         self.conn.pragma_query_value(None, "user_version", |r| r.get(0))
     }
 
+    /// Aggiunge o aggiorna un amico. Il preferito si cambia solo con [`Self::set_favorite`]: rifare
+    /// un invito con chi è già amico lo azzerava.
     pub fn upsert_friend(&self, f: &FriendRow) -> Result<(), DbError> {
         self.conn.execute(
             "INSERT INTO friends (id, tag, name, avatar_hash, accent, state, favorite, added_at, last_seen)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET tag=?2, name=?3, avatar_hash=?4, accent=?5,
-               state=?6, favorite=?7, last_seen=?9",
+               state=?6, last_seen=?9",
             params![
                 f.id, f.tag, f.name, f.avatar_hash, f.accent, f.state.as_str(),
                 f.favorite, f.added_at, f.last_seen
@@ -173,23 +189,11 @@ impl Db {
 
     /// Amici visibili: i bloccati restano solo nelle impostazioni.
     pub fn friends(&self) -> Result<Vec<FriendRow>, DbError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, tag, name, avatar_hash, accent, state, favorite, added_at, last_seen
              FROM friends WHERE state != 'blocked' ORDER BY favorite DESC, name COLLATE NOCASE",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(FriendRow {
-                id: r.get(0)?,
-                tag: r.get(1)?,
-                name: r.get(2)?,
-                avatar_hash: r.get(3)?,
-                accent: r.get(4)?,
-                state: FriendState::parse(&r.get::<_, String>(5)?),
-                favorite: r.get(6)?,
-                added_at: r.get(7)?,
-                last_seen: r.get(8)?,
-            })
-        })?;
+        let rows = stmt.query_map([], friend_row)?;
         rows.collect()
     }
 
@@ -199,7 +203,13 @@ impl Db {
     }
 
     pub fn friend(&self, id: &str) -> Result<Option<FriendRow>, DbError> {
-        Ok(self.friends()?.into_iter().find(|f| f.id == id))
+        self.conn
+            .prepare_cached(
+                "SELECT id, tag, name, avatar_hash, accent, state, favorite, added_at, last_seen
+                 FROM friends WHERE id = ?1 AND state != 'blocked'",
+            )?
+            .query_row([id], friend_row)
+            .optional()
     }
 
     /// Stato grezzo di un ID, anche se bloccato.
@@ -222,8 +232,15 @@ impl Db {
         Ok(())
     }
 
+    /// Amico visto adesso. Al massimo una scrittura al minuto per amico: la presenza arriva ogni
+    /// 15 secondi e «visto 1 min fa» non ha bisogno di più.
     pub fn touch_friend(&self, id: &str, now: i64) -> Result<(), DbError> {
-        self.conn.execute("UPDATE friends SET last_seen = ?2 WHERE id = ?1", params![id, now])?;
+        self.conn
+            .prepare_cached(
+                "UPDATE friends SET last_seen = ?2
+                 WHERE id = ?1 AND (last_seen IS NULL OR last_seen <= ?2 - 60 OR last_seen > ?2)",
+            )?
+            .execute(params![id, now])?;
         Ok(())
     }
 
@@ -262,7 +279,7 @@ impl Db {
     }
 
     pub fn devices(&self, friend_id: &str) -> Result<Vec<DeviceRow>, DbError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT friend_id, ts_node_id, ts_ip, hostname, os, can_host, shared_in, shared_out
              FROM friend_devices WHERE friend_id = ?1 ORDER BY hostname",
         )?;
@@ -302,6 +319,13 @@ impl Db {
         self.conn
             .query_row("SELECT data FROM avatars WHERE hash = ?1", [hash], |r| r.get(0))
             .optional()
+    }
+
+    /// L'avatar è già in cache? Senza leggere l'immagine.
+    pub fn has_avatar(&self, hash: &str) -> Result<bool, DbError> {
+        self.conn
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM avatars WHERE hash = ?1)")?
+            .query_row([hash], |r| r.get(0))
     }
 
     pub fn put_avatar(&self, hash: &str, data: &[u8]) -> Result<(), DbError> {
@@ -533,6 +557,33 @@ mod tests {
     }
 
     #[test]
+    fn repeated_invite_keeps_favorite_and_hides_blocked() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert_friend(&friend("a", "Luca", FriendState::Friend)).unwrap();
+        db.set_favorite("a", true).unwrap();
+        // Handshake rifatto con chi è già amico
+        db.upsert_friend(&friend("a", "Luca", FriendState::Friend)).unwrap();
+        assert!(db.friend("a").unwrap().unwrap().favorite);
+        db.set_friend_state("a", FriendState::Blocked).unwrap();
+        assert!(db.friend("a").unwrap().is_none());
+    }
+
+    #[test]
+    fn last_seen_is_written_at_most_once_a_minute() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert_friend(&friend("a", "Luca", FriendState::Friend)).unwrap();
+        let seen = |at| {
+            db.touch_friend("a", at).unwrap();
+            db.friend("a").unwrap().unwrap().last_seen
+        };
+        assert_eq!(seen(1000), Some(1000));
+        assert_eq!(seen(1015), Some(1000));
+        assert_eq!(seen(1060), Some(1060));
+        // Orologio tornato indietro: si riparte da adesso
+        assert_eq!(seen(500), Some(500));
+    }
+
+    #[test]
     fn devices_avatars_and_meta() {
         let db = Db::open_in_memory().unwrap();
         db.upsert_friend(&friend("a", "Luca", FriendState::Friend)).unwrap();
@@ -551,6 +602,7 @@ mod tests {
         assert_eq!(db.friend_by_node("n1").unwrap().as_deref(), Some("a"));
         db.put_avatar("h", b"webp").unwrap();
         assert_eq!(db.avatar("h").unwrap().as_deref(), Some(&b"webp"[..]));
+        assert!(db.has_avatar("h").unwrap() && !db.has_avatar("x").unwrap());
         db.set_meta("k", "v").unwrap();
         assert_eq!(db.meta("k").unwrap().as_deref(), Some("v"));
         db.remove_friend("a").unwrap();

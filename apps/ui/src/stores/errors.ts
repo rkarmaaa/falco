@@ -67,6 +67,13 @@ export function friendlyMessage(e: unknown, ctx: { name?: string } = {}): string
   return t('errors.generic', { why: msg });
 }
 
+/** Azione interrotta dall'utente: non è un errore e non si mostra. */
+export class Cancelled extends Error {}
+
+export function isCancelled(e: unknown): boolean {
+  return e instanceof Cancelled || (isRpcError(e) && (e.data as { reason?: unknown } | null | undefined)?.reason === 'cancelled');
+}
+
 /** Crea un errore senza mostrarlo (per gli avvisi in linea). */
 export function makeError(e: unknown, context: string, opts: { friendly?: string; source?: string; name?: string } = {}): AppError {
   const rpc = isRpcError(e) ? (e as RpcError & { method?: string }) : null;
@@ -101,7 +108,7 @@ export async function attempt<T>(context: string, fn: () => Promise<T>, opts: { 
   try {
     return await fn();
   } catch (e) {
-    reportError(e, context, opts);
+    if (!isCancelled(e)) reportError(e, context, opts);
     return undefined;
   }
 }

@@ -1,6 +1,6 @@
 //! Server di presenza FPP v1 (§5): solo sugli indirizzi Tailscale, ogni richiesta firmata.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,6 +18,7 @@ use falco_store::db::{DeviceRow, FriendRow, FriendState};
 use serde_json::json;
 use sha2::Digest;
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 
 use crate::core::{Shared, now};
 use crate::social;
@@ -44,6 +45,9 @@ impl Srv {
     /// Massimo 20 richieste al minuto per IP, poi 429.
     async fn rate_ok(&self, ip: IpAddr) -> bool {
         let mut map = self.limiter.lock().await;
+        if map.len() > 256 {
+            map.retain(|_, (since, _)| since.elapsed() <= Duration::from_secs(60));
+        }
         let entry = map.entry(ip).or_insert((Instant::now(), 0));
         if entry.0.elapsed() > Duration::from_secs(60) {
             *entry = (Instant::now(), 0);
@@ -334,12 +338,20 @@ async fn speedtest(
 /// Eco UDP per jitter e perdite: risponde solo agli indirizzi dei dispositivi degli amici.
 async fn udp_echo(core: Shared, sock: tokio::net::UdpSocket) {
     let mut buf = [0u8; 64];
+    // Un test manda 200 pacchetti di fila: l'amico riconosciuto si ricorda per qualche secondo
+    let mut last: Option<(IpAddr, Instant)> = None;
     loop {
-        let Ok((n, from)) = sock.recv_from(&mut buf).await else { continue };
+        let Ok((n, from)) = sock.recv_from(&mut buf).await else {
+            // Interfaccia sparita: senza pausa il ciclo occuperebbe un core intero
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        };
         if n != 13 || !buf.starts_with(b"FALCOECHO") {
             continue;
         }
-        let known = {
+        let recent =
+            last.is_some_and(|(ip, at)| ip == from.ip() && at.elapsed() < Duration::from_secs(5));
+        let known = recent || {
             let c = core.lock().await;
             c.db.friends().unwrap_or_default().iter().any(|f| {
                 c.db.devices(&f.id)
@@ -349,6 +361,9 @@ async fn udp_echo(core: Shared, sock: tokio::net::UdpSocket) {
             })
         };
         if known {
+            if !recent {
+                last = Some((from.ip(), Instant::now()));
+            }
             let _ = sock.send_to(&buf[..n], from).await;
         }
     }
@@ -400,8 +415,12 @@ async fn notify(
         Ok(id) => id,
         Err((code, msg)) => return err(code, &msg),
     };
-    let c = s.core.lock().await;
+    let mut c = s.core.lock().await;
     let name = c.db.friend(&id.to_string()).ok().flatten().map(|f| f.name).unwrap_or_default();
+    if c.ui_clients == 0 {
+        // La notifica apre la finestra: l'invito deve essere lì ad aspettare
+        c.play_invites.insert(id.to_string(), (name.clone(), now()));
+    }
     c.emit(events::PLAY_INVITE, json!({ "friendId": id.to_string(), "name": name }));
     c.notify_user(&format!("{name} ti invita a giocare"), "Apri Falco e premi «Entra».");
     StatusCode::NO_CONTENT.into_response()
@@ -556,38 +575,69 @@ fn router(s: Srv) -> Router {
         .with_state(s)
 }
 
-/// Ascolta solo sugli indirizzi Tailscale del dispositivo; si riallinea se cambiano.
+/// Apre la presenza su un indirizzo; `None` se non è ancora disponibile (si riprova al giro dopo).
+async fn listen(core: &Shared, srv: &Srv, ip: IpAddr, port: u16) -> Option<Vec<JoinHandle<()>>> {
+    let listener = match tokio::net::TcpListener::bind((ip, port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!("presenza non in ascolto su {ip}:{port}: {e}");
+            return None;
+        }
+    };
+    let app = router(srv.clone()).into_make_service_with_connect_info::<SocketAddr>();
+    let mut tasks = vec![tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    })];
+    if let Ok(u) = tokio::net::UdpSocket::bind((ip, port)).await {
+        tasks.push(tokio::spawn(udp_echo(core.clone(), u)));
+    }
+    Some(tasks)
+}
+
+/// Ogni quanto richiedere comunque gli indirizzi a Tailscale, anche se nulla sembra cambiato.
+const RECHECK: Duration = Duration::from_secs(600);
+
+/// Ascolta solo sugli indirizzi Tailscale del dispositivo; si riallinea se cambiano. A ogni minuto
+/// si guardano le interfacce (gratis); la CLI di Tailscale parte solo se c'è un motivo.
 pub async fn run(core: Shared) {
     let srv = Srv { core: core.clone(), limiter: Arc::default(), whois: Arc::default() };
-    let mut bound: Vec<(IpAddr, u16)> = Vec::new();
-    let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut open: HashMap<(IpAddr, u16), Vec<JoinHandle<()>>> = HashMap::new();
+    let mut seen = None;
+    let mut checked = Instant::now();
+    let mut complete = false;
     loop {
         let (ts, port) = {
             let c = core.lock().await;
             (c.net.clone(), c.config.config().network.presence_port)
         };
-        let net = crate::core::Core::net_status(ts).await;
-        let mut want: Vec<(IpAddr, u16)> =
-            crate::netmodes::bind_ips(&core, &net).await.into_iter().map(|ip| (ip, port)).collect();
-        want.sort();
-        if want != bound {
-            tasks.drain(..).for_each(|t| t.abort());
+        let now = (falco_net::lan::interface_ips(), port, crate::netmodes::mode(&core).await);
+        // Un ascolto finito da solo va riaperto
+        open.retain(|_, tasks| tasks.first().is_some_and(|t| !t.is_finished()));
+        if !complete
+            || open.is_empty()
+            || seen.as_ref() != Some(&now)
+            || checked.elapsed() >= RECHECK
+        {
+            let net = crate::core::Core::net_status(ts).await;
+            let ips = crate::netmodes::bind_ips(&core, &net).await;
+            let want: HashSet<(IpAddr, u16)> = ips.into_iter().map(|ip| (ip, port)).collect();
+            open.retain(|key, tasks| {
+                let keep = want.contains(key);
+                if !keep {
+                    tasks.iter().for_each(JoinHandle::abort);
+                }
+                keep
+            });
             for (ip, port) in &want {
-                match tokio::net::TcpListener::bind((*ip, *port)).await {
-                    Ok(l) => {
-                        let app =
-                            router(srv.clone()).into_make_service_with_connect_info::<SocketAddr>();
-                        tasks.push(tokio::spawn(async move {
-                            let _ = axum::serve(l, app).await;
-                        }));
-                        if let Ok(u) = tokio::net::UdpSocket::bind((*ip, *port)).await {
-                            tasks.push(tokio::spawn(udp_echo(core.clone(), u)));
-                        }
-                    }
-                    Err(e) => tracing::warn!("presenza non in ascolto su {ip}:{port}: {e}"),
+                if !open.contains_key(&(*ip, *port))
+                    && let Some(tasks) = listen(&core, &srv, *ip, *port).await
+                {
+                    open.insert((*ip, *port), tasks);
                 }
             }
-            bound = want;
+            complete = open.len() == want.len();
+            seen = Some(now);
+            checked = Instant::now();
         }
         tokio::time::sleep(Duration::from_secs(60)).await;
     }

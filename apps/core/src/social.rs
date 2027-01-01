@@ -152,7 +152,7 @@ pub struct FriendView {
     pub rtt_ms: Option<u32>,
 }
 
-fn live_state(row: &FriendRow, live: Option<&Live>) -> FriendLiveState {
+pub fn live_state(row: &FriendRow, live: Option<&Live>) -> FriendLiveState {
     if row.state == FriendState::Pending {
         return FriendLiveState::Pending;
     }
@@ -167,6 +167,15 @@ fn live_state(row: &FriendRow, live: Option<&Live>) -> FriendLiveState {
             Some(_) => FriendLiveState::Online,
         },
     }
+}
+
+/// Amici da cui si può entrare adesso (ID e nome), per il menu del tray: senza foto né dispositivi.
+pub fn playing(c: &Core) -> Vec<(String, String)> {
+    let rows = c.db.friends().unwrap_or_default();
+    rows.into_iter()
+        .filter(|r| live_state(r, c.live.get(&r.id)) == FriendLiveState::Playing)
+        .map(|r| (r.id, r.name))
+        .collect()
 }
 
 pub fn friend_views(c: &Core) -> Vec<FriendView> {
@@ -304,7 +313,8 @@ fn probe(me: &Identity, t: &Target) -> Option<Probe> {
         else {
             continue;
         };
-        let rtt_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+        // Connessione nuova più richiesta: due andate e ritorno
+        let rtt_ms = u32::try_from(started.elapsed().as_millis() / 2).unwrap_or(u32::MAX);
         let p = Probe { addr: addr.clone(), status, etag: tag, body, rtt_ms };
         if p.ok() {
             return Some(p);
@@ -314,12 +324,18 @@ fn probe(me: &Identity, t: &Target) -> Option<Probe> {
     failed
 }
 
+/// Latenza da mostrare: oscillazioni sotto i 5 ms o il 20% non contano, altrimenti ogni giro
+/// rimanderebbe alla finestra tutta la lista.
+fn steady_rtt(before: Option<u32>, new: u32) -> u32 {
+    before.filter(|old| old.abs_diff(new) < (old / 5).max(5)).unwrap_or(new)
+}
+
 /// Nuovo stato di un amico dopo un'interrogazione. Funzione pura: tutta la logica sta qui.
 fn next_live(before: &Live, probe: Option<&Probe>) -> Live {
     match probe {
         Some(p) if p.status == 304 && before.presence.is_some() => Live {
             address: Some(p.addr.clone()),
-            rtt_ms: Some(p.rtt_ms),
+            rtt_ms: Some(steady_rtt(before.rtt_ms, p.rtt_ms)),
             error: None,
             misses: 0,
             ..before.clone()
@@ -329,7 +345,7 @@ fn next_live(before: &Live, probe: Option<&Probe>) -> Live {
                 presence: Some(presence),
                 etag: p.etag.clone(),
                 address: Some(p.addr.clone()),
-                rtt_ms: Some(p.rtt_ms),
+                rtt_ms: Some(steady_rtt(before.rtt_ms, p.rtt_ms)),
                 error: None,
                 misses: 0,
                 device_sent_at: before.device_sent_at,
@@ -342,7 +358,7 @@ fn next_live(before: &Live, probe: Option<&Probe>) -> Live {
         Some(p) => Live { error: Some(p.status), ..offline(before) },
         // Nessuna risposta: si aspetta un altro giro prima di dirlo offline
         None if before.presence.is_some() && before.misses + 1 < MISSES_OFFLINE => {
-            Live { misses: before.misses + 1, rtt_ms: None, ..before.clone() }
+            Live { misses: before.misses + 1, ..before.clone() }
         }
         None => Live { error: Some(0), ..offline(before) },
     }
@@ -391,7 +407,8 @@ async fn apply_probe(shared: &Shared, me: &Identity, t: &Target, result: Option<
             let _ = c.db.touch_friend(&t.id, now());
         }
         let fetch = live.address.clone().filter(|_| profile_outdated(&c, &t.id, &live));
-        let changed = live != before;
+        // Solo ciò che si vede: contatori ed etag non fanno ridisegnare nulla
+        let changed = live.presence != before.presence || live.rtt_ms != before.rtt_ms;
         c.live.insert(t.id.clone(), live);
         (changed, fetch, announce)
     };
@@ -423,7 +440,7 @@ fn profile_outdated(c: &Core, id: &str, live: &Live) -> bool {
     let avatar_missing = cached
         .as_ref()
         .and_then(|p| p.profile.avatar.as_deref())
-        .is_some_and(|h| c.db.avatar(h).ok().flatten().is_none());
+        .is_some_and(|h| !c.db.has_avatar(h).unwrap_or(false));
     presence.profile_updated_at > cached_at || avatar_missing
 }
 
@@ -537,7 +554,7 @@ pub async fn refresh_profile(shared: &Shared, me: &Identity, address: &str) -> b
     let Some(sp) = profile else { return false };
     let accepted = accept_profile(&*shared.lock().await, &sp);
     if let Some(hash) = sp.profile.avatar.clone() {
-        let has = shared.lock().await.db.avatar(&hash).ok().flatten().is_some();
+        let has = shared.lock().await.db.has_avatar(&hash).unwrap_or(false);
         if !has {
             let (me3, a3, h3) = (me.clone(), address.to_owned(), hash.clone());
             let bytes = tokio::task::spawn_blocking(move || {
@@ -568,7 +585,10 @@ pub async fn refresh_profile(shared: &Shared, me: &Identity, address: &str) -> b
 }
 
 pub fn emit_friends(c: &Core) {
-    c.emit(events::PRESENCE_CHANGED, json!({ "friends": friend_views(c) }));
+    // Nel tray nessuno ascolta: la lista con le foto non si prepara nemmeno
+    if c.ui_clients > 0 {
+        c.emit(events::PRESENCE_CHANGED, json!({ "friends": friend_views(c) }));
+    }
     c.refresh_tray();
 }
 
@@ -667,6 +687,15 @@ mod tests {
         p.rtt_ms = 55;
         let again = next_live(&l, Some(&p));
         assert_eq!((again.presence, again.rtt_ms), (l.presence, Some(55)));
+    }
+
+    #[test]
+    fn small_latency_changes_are_ignored() {
+        assert_eq!(steady_rtt(None, 30), 30);
+        assert_eq!(steady_rtt(Some(10), 14), 10);
+        assert_eq!(steady_rtt(Some(10), 15), 15);
+        assert_eq!(steady_rtt(Some(100), 81), 100);
+        assert_eq!(steady_rtt(Some(100), 80), 80);
     }
 
     #[test]

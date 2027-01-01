@@ -233,7 +233,7 @@ Il core espone un piccolo server HTTP sulla porta 47900 (configurabile), legato 
 | Solo tray | Ogni 60 s | Ogni 60 s, solo amici preferiti |
 | Durante lo streaming | Sospeso | Sospeso, tranne la sessione attiva |
 
-La v1 legge lo stato con `tailscale status --json`. Un'ottimizzazione da M5 sostituisce il polling con la sottoscrizione agli eventi della LocalAPI di Tailscale.
+La v1 legge lo stato con `tailscale status --json`. Un'ottimizzazione da M5 sostituisce il polling con la sottoscrizione agli eventi della LocalAPI di Tailscale: il processo che li segue (circa 40 MB) resta acceso solo con la finestra aperta.
 
 **Tabelle SQLite**
 

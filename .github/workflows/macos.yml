@@ -1,35 +1,118 @@
 name: macOS
 
-# Pacchetto macOS universale (Apple Silicon e Intel) per una release già pubblicata da Windows:
-# aggiunge .dmg e .app.tar.gz firmato per l'updater, e le voci darwin a latest.json.
+# Pacchetto macOS universale (Apple Silicon e Intel), provato e firmato per l'updater.
+# - da release.yml: costruito insieme a Windows, pubblicato da lì
+# - a mano con un tag: aggiunge il Mac a una release già pubblicata; senza tag è solo una prova
+# - su main quando cambiano le dipendenze: riempie la cache. Quella creata da un tag non è
+#   visibile agli altri tag, e ogni rilascio ripartiva da zero (40 minuti)
 # Beta: su Mac si guarda e si gioca dagli amici (Moonlight incluso); condividere arriverà dopo.
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release a cui aggiungere il Mac (es. beta-1.0.0-rc.9)"
-        required: true
-      runner:
-        description: "Mac di GitHub: macos-15-intel se quelli ARM sono tutti occupati"
-        default: macos-latest
-  # Chiamato da release.yml dopo la pubblicazione di Windows
+        description: "Release a cui aggiungere il Mac (es. beta-1.0.0-rc.9); vuoto = solo prova"
+        default: ""
+      arm:
+        description: "Prova l'app anche su un Mac ARM (può restare in coda)"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: [Cargo.lock, apps/ui/package-lock.json, scripts/build-falco-net.sh, scripts/macos-smoke.mjs, .github/workflows/macos.yml]
   workflow_call:
-    inputs:
-      tag:
-        type: string
-        required: true
-      runner:
-        type: string
-        default: macos-latest
 
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+  # GitHub ha troppo pochi Mac ARM: i job restano senza macchina e dopo 15 minuti li annulla
+  # («not acquired by Runner»). Quelli Intel partono subito e compilano per entrambi
+  GO_VERSION: "1.27.5"
+
 jobs:
-  mac:
-    runs-on: ${{ inputs.runner || 'macos-latest' }}
+  # Servizio di rete (ADR 0020): tailscaled open source. Go puro, si compila su Linux
+  net:
+    name: Servizio di rete
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: target/falco-net
+          key: falco-net-${{ hashFiles('scripts/build-falco-net.sh') }}-go${{ env.GO_VERSION }}
+      - uses: actions/setup-go@v5
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: bash scripts/build-falco-net.sh compile
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-net
+          path: target/falco-net
+          if-no-files-found: error
+          retention-days: 3
+
+  build:
+    name: Falco · ${{ matrix.arch }}
+    strategy:
+      matrix:
+        include:
+          - { arch: arm64, target: aarch64-apple-darwin }
+          - { arch: x64, target: x86_64-apple-darwin }
+    runs-on: macos-15-intel
+    timeout-minutes: 45
     env:
       FALCO_HUB_URL: https://falcoapp.pages.dev
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mac-release-${{ matrix.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/ui/package-lock.json
+      - name: Core
+        run: |
+          cargo build --release -p falco-core --target ${{ matrix.target }}
+          # Tauri cerca il core accanto alla finestra, e la cartella dei motori di Windows
+          mkdir -p apps/ui/src-tauri/binaries target/release/engines
+          cp target/${{ matrix.target }}/release/falco-core apps/ui/src-tauri/binaries/falco-core-${{ matrix.target }}
+      - name: Finestra
+        working-directory: apps/ui
+        run: |
+          npm ci
+          npx tauri build --no-bundle --target ${{ matrix.target }} --config src-tauri/tauri.bundle.json
+      - run: |
+          mkdir out
+          cp target/${{ matrix.target }}/release/falco-core target/${{ matrix.target }}/release/falco-ui out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-${{ matrix.target }}
+          path: out
+          if-no-files-found: error
+          retention-days: 3
+
+  bundle:
+    name: Pacchetto e prova di avvio
+    needs: [net, build]
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    env:
       # Chiave minisign dell'updater (segreti del repository, ADR 0008)
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -37,79 +120,124 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
+          ref: ${{ inputs.tag || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: apps/ui/package-lock.json
-
-      - name: Core universale
-        run: |
-          cargo build --release -p falco-core --target aarch64-apple-darwin
-          cargo build --release -p falco-core --target x86_64-apple-darwin
-          mkdir -p apps/ui/src-tauri/binaries
-          # Tauri compila ogni architettura a parte e cerca il core di ognuna, poi quello universale
-          for t in aarch64-apple-darwin x86_64-apple-darwin; do
-            cp "target/$t/release/falco-core" "apps/ui/src-tauri/binaries/falco-core-$t"
-          done
-          lipo -create -output apps/ui/src-tauri/binaries/falco-core-universal-apple-darwin \
-            target/aarch64-apple-darwin/release/falco-core target/x86_64-apple-darwin/release/falco-core
-
-      # Moonlight ufficiale (universale) dentro Falco.app/Contents/Helpers
-      - name: Moonlight
-        run: |
-          gh release download --repo moonlight-stream/moonlight-qt --pattern 'Moonlight-*.dmg' --dir "$RUNNER_TEMP/ml"
-          dmg=$(ls "$RUNNER_TEMP"/ml/Moonlight-*.dmg | head -1)
-          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/mlmount" "$dmg"
-          mkdir -p target/macos-helpers
-          cp -R "$RUNNER_TEMP/mlmount/Moonlight.app" target/macos-helpers/
-          hdiutil detach "$RUNNER_TEMP/mlmount"
-          # La cartella dei motori di Windows non esiste qui: vuota, per la configurazione comune
-          mkdir -p target/release/engines
-
-      # Servizio di rete (ADR 0020): tailscaled open source, universale
-      - uses: actions/setup-go@v5
+      - uses: actions/download-artifact@v4
         with:
-          go-version: "1.27.5"
-          cache: false
-      - name: Servizio di rete
-        run: scripts/build-falco-net.sh
+          pattern: mac-*
+          path: in
+      - name: Binari universali
+        run: |
+          bin=target/universal-apple-darwin/release
+          mkdir -p $bin target/release/engines target/falco-net apps/ui/src-tauri/binaries
+          for b in falco-core falco-ui; do
+            lipo -create -output $bin/$b in/mac-aarch64-apple-darwin/$b in/mac-x86_64-apple-darwin/$b
+            chmod +x $bin/$b
+          done
+          cp $bin/falco-core apps/ui/src-tauri/binaries/falco-core-universal-apple-darwin
+          cp in/mac-net/* target/falco-net/
+          bash scripts/build-falco-net.sh package
 
-      - name: Interfaccia e pacchetto
+      # Moonlight ufficiale (universale) dentro Falco.app/Contents/Helpers; SHA-256 fissato
+      - name: Moonlight
+        timeout-minutes: 5
+        run: |
+          dmg="$RUNNER_TEMP/moonlight.dmg"
+          curl -fsSL --retry 3 -o "$dmg" https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/Moonlight-6.2.0.dmg
+          echo "43617e5210d53968fcfb4a46526d1625a9056c6fe97e731673c31193dae776fc  $dmg" | shasum -a 256 -c
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/mlmount" "$dmg"
+          cp -R "$RUNNER_TEMP/mlmount/Moonlight.app" target/macos-helpers/
+          hdiutil detach "$RUNNER_TEMP/mlmount" || hdiutil detach -force "$RUNNER_TEMP/mlmount"
+
+      - name: Falco.app
+        timeout-minutes: 10
         working-directory: apps/ui
         run: |
           npm ci
-          npx tauri build --target universal-apple-darwin --bundles app,dmg \
+          npx tauri bundle --target universal-apple-darwin --bundles app \
             --config src-tauri/tauri.bundle.json \
             --config '{"bundle":{"macOS":{"signingIdentity":"-","files":{"Helpers/Moonlight.app":"../../../target/macos-helpers/Moonlight.app","Helpers/falco-net":"../../../target/macos-helpers/falco-net","Resources/falco-net-LICENSE.txt":"../../../target/macos-helpers/falco-net-LICENSE.txt"}}}}'
+          app="$GITHUB_WORKSPACE/target/universal-apple-darwin/release/bundle/macos/Falco.app"
+          codesign --verify --strict --verbose=2 "$app"
+          for b in falco-core falco-ui; do lipo "$app/Contents/MacOS/$b" -verify_arch arm64 x86_64; done
+          "$app/Contents/MacOS/falco-core" --version
 
-      - name: Pubblicazione nella release
+      # Un pacchetto che non si apre non si pubblica
+      - name: Prova di avvio
+        timeout-minutes: 4
+        run: node scripts/macos-smoke.mjs target/universal-apple-darwin/release/bundle/macos/Falco.app "$RUNNER_TEMP/falco-mac.png"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: prova-mac
+          path: ${{ runner.temp }}/falco-mac.png
+          if-no-files-found: ignore
+
+      # Immagine con hdiutil: lo script di Tauri passa da Finder e su questi Mac a volte si pianta
+      - name: Immagine disco e firma
+        timeout-minutes: 10
         run: |
-          tag="${{ inputs.tag }}"
-          b=target/universal-apple-darwin/release/bundle
-          dmg=$(ls $b/dmg/*.dmg | head -1)
-          name="Falco_${tag#beta-}_universal"
-          cp "$dmg" "$RUNNER_TEMP/$name.dmg"
-          # Pacchetto dell'updater: l'app compressa, firmata con la chiave minisign (come su Windows)
-          tar -czf "$RUNNER_TEMP/$name.app.tar.gz" -C $b/macos Falco.app
-          (cd apps/ui && npx tauri signer sign "$RUNNER_TEMP/$name.app.tar.gz")
-          test -s "$RUNNER_TEMP/$name.app.tar.gz.sig"
-          gh release upload "$tag" "$RUNNER_TEMP/$name.dmg" "$RUNNER_TEMP/$name.app.tar.gz" "$RUNNER_TEMP/$name.app.tar.gz.sig" --clobber
-          # latest.json: le voci darwin puntano allo stesso pacchetto universale
-          gh release download "$tag" --pattern latest.json --dir "$RUNNER_TEMP/m" --clobber
-          node -e '
-            const fs = require("fs");
-            const [file, sig, url] = process.argv.slice(1);
-            const m = JSON.parse(fs.readFileSync(file, "utf8"));
-            const entry = { signature: fs.readFileSync(sig, "utf8").trim(), url };
-            m.platforms["darwin-aarch64"] = entry;
-            m.platforms["darwin-x86_64"] = entry;
-            fs.writeFileSync(file, JSON.stringify(m, null, 2));
-          ' "$RUNNER_TEMP/m/latest.json" "$RUNNER_TEMP/$name.app.tar.gz.sig" \
-            "https://github.com/${GITHUB_REPOSITORY}/releases/download/$tag/$name.app.tar.gz"
-          gh release upload "$tag" "$RUNNER_TEMP/m/latest.json" --clobber
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          name="Falco_${version}_universal"
+          b=target/universal-apple-darwin/release/bundle/macos
+          mkdir -p dist "$RUNNER_TEMP/dmg"
+          tar -czf "dist/$name.app.tar.gz" -C $b Falco.app
+          ditto $b/Falco.app "$RUNNER_TEMP/dmg/Falco.app"
+          ln -s /Applications "$RUNNER_TEMP/dmg/Applications"
+          for n in 1 2 3; do
+            hdiutil create -volname Falco -srcfolder "$RUNNER_TEMP/dmg" -format UDZO -ov "dist/$name.dmg" && break
+            [ $n -lt 3 ] || exit 1
+            sleep 5
+          done
+          hdiutil verify -quiet "dist/$name.dmg"
+          (cd apps/ui && npx tauri signer sign "$GITHUB_WORKSPACE/dist/$name.app.tar.gz")
+          test -s "dist/$name.app.tar.gz.sig" && ls -la dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  arm:
+    name: Prova di avvio · Mac ARM
+    if: inputs.arm
+    needs: bundle
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac
+          path: dist
+      - run: |
+          tar -xzf dist/*.app.tar.gz
+          node scripts/macos-smoke.mjs Falco.app falco-mac-arm.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: prova-mac-arm
+          path: falco-mac-arm.png
+          if-no-files-found: ignore
+
+  publish:
+    name: Pubblicazione nella release
+    if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+    needs: bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-mac.sh "${{ inputs.tag }}" dist

@@ -38,6 +38,8 @@ export interface StateSnapshot {
   oauthConfigured: boolean;
   /** Sessione da ospite in corso. */
   session?: SessionInfo | null;
+  /** Versione nuova già trovata dal core. */
+  update?: string;
 }
 
 /** Sessione da ospite: da `session.started` o dallo snapshot. */
@@ -141,6 +143,8 @@ export interface Friend {
 
 export interface MyProfile {
   exists: boolean;
+  /** Il portachiavi aspetta l'utente (macOS chiede la password): non si sa ancora se c'è. */
+  waiting?: boolean;
   id?: string;
   tag?: string;
   accent?: string;

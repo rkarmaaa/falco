@@ -39,7 +39,7 @@ pub fn parse_netcheck(out: &str) -> Option<Netcheck> {
 }
 
 pub async fn netcheck(ts: &Tailscale) -> Option<Netcheck> {
-    let out = ts.run(&["netcheck", "--format", "json"]).await.ok()?;
+    let out = ts.run_for(&["netcheck", "--format", "json"], Duration::from_secs(12)).await.ok()?;
     parse_netcheck(&String::from_utf8_lossy(&out))
 }
 
@@ -192,22 +192,30 @@ pub async fn local_setup() -> LocalSetup {
     LocalSetup { wifi, wifi_band: None, on_battery, power_saver, other_vpns }
 }
 
-/// Segue gli eventi di Tailscale (LocalAPI via `debug watch-ipn`): chiama `on_change` a ogni notifica.
-pub async fn watch_ipn(ts: &Tailscale, mut on_change: impl FnMut()) {
+/// Segue gli eventi di Tailscale (LocalAPI via `debug watch-ipn`): chiama `on_change` a ogni
+/// notifica, con `true` se è cambiato lo stato del collegamento (acceso, spento, da accedere).
+pub async fn watch_ipn(ts: &Tailscale, mut on_change: impl FnMut(bool)) {
     use tokio::io::{AsyncBufReadExt, BufReader};
-    let Some(bin) = crate::tailscale::locate_cli() else { return };
-    let _ = ts;
-    let mut cmd = crate::tailscale::cli_command(&bin);
+    let Some(bin) = ts.bin() else { return };
+    let mut cmd = crate::tailscale::cli_command(bin);
     cmd.args(["debug", "watch-ipn"]).stdout(std::process::Stdio::piped()).kill_on_drop(true);
     let Ok(mut child) = cmd.spawn() else { return };
     let Some(out) = child.stdout.take() else { return };
     let mut lines = BufReader::new(out).lines();
+    let mut state = false;
     while let Ok(Some(line)) = lines.next_line().await {
+        state |= is_state_line(&line);
         // Ogni notifica è un oggetto JSON multilinea che termina con «}» a inizio riga
         if line == "}" {
-            on_change();
+            on_change(std::mem::take(&mut state));
         }
     }
+}
+
+/// Campo `State` al primo livello della notifica (un solo rientro), non quelli annidati.
+fn is_state_line(line: &str) -> bool {
+    let inner = line.strip_prefix('\t').or_else(|| line.strip_prefix("  ")).unwrap_or(line);
+    inner.starts_with("\"State\":") && !inner.contains("null")
 }
 
 #[cfg(test)]
@@ -221,6 +229,14 @@ mod tests {
         assert!(n.udp && n.ipv4 && !n.ipv6);
         assert_eq!(n.mapping_varies_by_dest_ip, Some(true));
         assert_eq!(n.preferred_derp, 4);
+    }
+
+    #[test]
+    fn only_top_level_state_counts() {
+        assert!(is_state_line("\t\"State\": 6,"));
+        assert!(is_state_line("  \"State\": 6,"));
+        assert!(!is_state_line("\t\t\"State\": 6,"));
+        assert!(!is_state_line("\t\"State\": null,"));
     }
 
     #[test]

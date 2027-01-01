@@ -17,18 +17,21 @@ pub async fn serve(core: Shared, listener: Listener) {
                 let core = core.clone();
                 tokio::spawn(async move {
                     let (rx, tx) = transport::split(stream);
-                    core.lock().await.ui_clients += 1;
+                    core.lock().await.ui_changed(true);
                     core.lock().await.poke.notify_one();
                     // Finestra aperta: inviti e richieste subito, non al prossimo giro del Hub
                     crate::hub::poke();
                     if let Err(e) = connection(core.clone(), rx, tx).await {
                         tracing::debug!("connessione IPC chiusa: {e}");
                     }
-                    let mut c = core.lock().await;
-                    c.ui_clients = c.ui_clients.saturating_sub(1);
+                    core.lock().await.ui_changed(false);
                 });
             }
-            Err(e) => tracing::warn!("accept IPC: {e}"),
+            Err(e) => {
+                // Un errore che si ripete non deve occupare un core intero
+                tracing::warn!("accept IPC: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
         }
     }
 }
@@ -250,20 +253,82 @@ struct KnockDecision {
     accept: bool,
 }
 
-/// «Entra» da un amico: bussa, poi avvia lo stream (usato da UI e tray). Moonlight si collega allo
-/// stesso IP che ha risposto alla presenza, sulla porta di Sunshine che l'amico ha annunciato.
-pub async fn join_friend(core: &Shared, id: &str, app: &str) -> Result<(), RpcError> {
-    if core.lock().await.streaming {
-        return Err(RpcError::new(codes::SESSION_FAILED, "c'è già una sessione attiva"));
+/// Identità pronta? Aspetta poco: se macOS sta chiedendo la password la finestra deve poterlo
+/// dire, e quando arriva la risposta lo sa da `presence.changed`.
+async fn keychain_ready(core: &Shared) -> Result<bool, RpcError> {
+    use crate::core::Keychain;
+    let mut state = {
+        let c = core.lock().await;
+        if c.me.is_some() {
+            return Ok(true);
+        }
+        let failed = matches!(&*c.keychain.borrow(), Keychain::Failed(_));
+        if failed {
+            crate::core::open_keychain(&c, core.clone());
+        }
+        c.keychain.subscribe()
+    };
+    let wait = state.wait_for(|k| *k != Keychain::Loading);
+    match tokio::time::timeout(std::time::Duration::from_secs(5), wait).await {
+        Err(_) => Ok(false),
+        Ok(Ok(k)) => match &*k {
+            Keychain::Failed(why) => Err(RpcError::new(codes::INTERNAL, why.clone())),
+            _ => Ok(true),
+        },
+        Ok(Err(e)) => Err(internal(e)),
     }
+}
+
+/// Inviti a giocare più vecchi di così non si mostrano più all'apertura della finestra.
+const PLAY_INVITE_TTL_S: i64 = 600;
+
+fn cancelled() -> RpcError {
+    RpcError::new(codes::SESSION_FAILED, "ingresso annullato")
+        .with_data(json!({ "reason": "cancelled" }))
+}
+
+/// «Entra» da un amico: bussa, poi avvia lo stream (usato da UI e tray). Uno alla volta, e
+/// `session.leave` lo annulla in qualunque momento.
+pub async fn join_friend(core: &Shared, id: &str, app: &str) -> Result<(), RpcError> {
+    let cancel = std::sync::Arc::new(crate::core::JoinCancel::default());
+    {
+        let mut c = core.lock().await;
+        if c.streaming || c.joining.is_some() {
+            return Err(RpcError::new(codes::SESSION_FAILED, "c'è già una sessione attiva"));
+        }
+        c.joining = Some(cancel.clone());
+    }
+    let out = enter(core, id, app, &cancel).await;
+    core.lock().await.joining = None;
+    out
+}
+
+/// Moonlight si collega allo stesso IP che ha risposto alla presenza, sulla porta di Sunshine che
+/// l'amico ha annunciato.
+async fn enter(
+    core: &Shared,
+    id: &str,
+    app: &str,
+    cancel: &crate::core::JoinCancel,
+) -> Result<(), RpcError> {
     // Rientro (cambio di qualità): l'«esco» di prima deve arrivare all'host prima di bussare di
     // nuovo, altrimenti toglierebbe la sessione appena accettata
     let leaving = core.lock().await.leaving.take();
     if let Some(leaving) = leaving {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(4), leaving).await;
     }
-    let addr = friend_address(core, id).await?;
-    let permissions = knock_friend(core, &addr).await?;
+    let knock = async {
+        let addr = friend_address(core, id).await?;
+        let permissions = knock_friend(core, &addr).await?;
+        Ok::<_, RpcError>((addr, permissions))
+    };
+    let (addr, permissions) = tokio::select! {
+        r = knock => r?,
+        () = cancel.wait() => {
+            withdraw(core, id).await;
+            return Err(cancelled());
+        }
+    };
     let (port, name) = {
         let mut c = core.lock().await;
         c.joined = Some(id.to_owned());
@@ -278,13 +343,43 @@ pub async fn join_friend(core: &Shared, id: &str, app: &str) -> Result<(), RpcEr
     let info = crate::guest::SessionInfo { friend_id: Some(id.to_owned()), name, permissions };
     let started = crate::guest::join(core.clone(), address, app.to_owned(), info).await;
     if started.is_err() {
-        // Moonlight non è partito: nessuna sessione da chiudere più tardi
-        let mut c = core.lock().await;
-        if !c.streaming {
-            c.joined = None;
+        // Moonlight non è partito: nessuna sessione da chiudere più tardi, ma l'host ci ha già
+        // dato un posto e va liberato
+        {
+            let mut c = core.lock().await;
+            if !c.streaming {
+                c.joined = None;
+            }
         }
+        withdraw(core, id).await;
+    } else if cancel.cancelled() {
+        // Annullato mentre Moonlight partiva: lo si chiude subito, l'host viene avvisato alla fine
+        if let Some(stop) = core.lock().await.session_stop.take() {
+            let _ = stop.send(());
+        }
+        return Err(cancelled());
     }
     started.map_err(anyhow_err(codes::SESSION_FAILED))
+}
+
+/// Avvisa l'host che non entriamo più, senza far aspettare chi ha annullato.
+async fn withdraw(core: &Shared, id: &str) {
+    let mut c = core.lock().await;
+    let addr = c.live.get(id).and_then(|l| l.address.clone());
+    let me = c.me.as_ref().map(|m| m.identity.clone());
+    if let (Some(addr), Some(me)) = (addr, me) {
+        c.leaving = Some(tokio::task::spawn_blocking(move || {
+            let _ = crate::social::fpp_call(
+                &me,
+                "POST",
+                &addr,
+                "/v1/session/leave",
+                Some(&json!({})),
+                None,
+                std::time::Duration::from_secs(3),
+            );
+        }));
+    }
 }
 
 /// Bussa all'host prima di avviare Moonlight (§7); errore con il motivo se rifiutato.
@@ -492,14 +587,18 @@ async fn dispatch(core: &Shared, req: Request) -> Result<Value, RpcError> {
         }
         methods::HOST_ANSWER_KNOCK => {
             let p: KnockDecision = params(req.params)?;
-            if let Some(tx) = core.lock().await.knocks.remove(&p.friend_id) {
-                let _ = tx.send(p.accept);
+            if let Some(k) = core.lock().await.knocks.remove(&p.friend_id) {
+                let _ = k.answer.send(p.accept);
             }
             return Ok(Value::Null);
         }
         methods::SESSION_LEAVE => {
-            if let Some(stop) = core.lock().await.session_stop.take() {
+            let mut c = core.lock().await;
+            if let Some(stop) = c.session_stop.take() {
                 let _ = stop.send(());
+            } else if let Some(joining) = &c.joining {
+                // Si sta ancora bussando o collegando
+                joining.cancel();
             }
             return Ok(Value::Null);
         }
@@ -647,8 +746,41 @@ async fn dispatch(core: &Shared, req: Request) -> Result<Value, RpcError> {
                     "imposta prima l'URL di Headscale",
                 ));
             }
-            let out = ts.run(&["login", "--login-server", &url]).await.map_err(internal)?;
-            return Ok(json!({ "output": String::from_utf8_lossy(&out) }));
+            // La CLI scrive il link di accesso e resta in attesa: il browser lo apre Falco
+            let login = ts.login_url(&url).await.map_err(internal)?;
+            if let Some(login) = &login {
+                opener::open_browser(login).map_err(internal)?;
+            }
+            return Ok(json!({ "url": login }));
+        }
+        methods::PROFILE_CREATE => {
+            let p: CreateProfile = params(req.params)?;
+            if !keychain_ready(core).await? {
+                return Err(RpcError::new(codes::INTERNAL, "il portachiavi aspetta la password"));
+            }
+            // Profilo già presente (UI rimasta indietro): niente errore, la UI lo ricarica
+            if core.lock().await.me.is_some() {
+                return Ok(Value::Null);
+            }
+            let key = tokio::task::spawn_blocking(crate::identity::load_or_create_key)
+                .await
+                .map_err(internal)?
+                .map_err(anyhow_err(codes::INTERNAL))?;
+            let mut c = core.lock().await;
+            if c.me.is_none() {
+                let me = crate::identity::Me::create(&c.db, key, &p.name, crate::core::now())
+                    .map_err(anyhow_err(codes::INVALID_PARAMS))?;
+                c.me = Some(me);
+                crate::hub::forget_registration();
+                crate::hub::poke();
+                c.emit(events::PRESENCE_CHANGED, json!({ "self": { "hasProfile": true } }));
+            }
+            return Ok(Value::Null);
+        }
+        methods::PROFILE_GET => {
+            if !keychain_ready(core).await? {
+                return Ok(json!({ "exists": false, "waiting": true }));
+            }
         }
         methods::FRIEND_REMOVE => {
             let p: FriendRef = params(req.params)?;
@@ -664,15 +796,6 @@ async fn dispatch(core: &Shared, req: Request) -> Result<Value, RpcError> {
     }
 
     let mut c = core.lock().await;
-    // Il portachiavi può non essere pronto all'avvio del core: si riprova a ogni richiesta
-    if c.me.is_none()
-        && matches!(req.method.as_str(), methods::PROFILE_GET | methods::PROFILE_CREATE)
-    {
-        match crate::identity::Me::load(&c.db) {
-            Ok(me) => c.me = me,
-            Err(e) => return Err(anyhow_err(codes::INTERNAL)(e)),
-        }
-    }
     match req.method.as_str() {
         methods::PROFILE_GET => Ok(match c.me.as_ref() {
             None => json!({ "exists": false }),
@@ -687,20 +810,6 @@ async fn dispatch(core: &Shared, req: Request) -> Result<Value, RpcError> {
                     .map(|b| crate::identity::data_url(&b)),
             }),
         }),
-        methods::PROFILE_CREATE => {
-            let p: CreateProfile = params(req.params)?;
-            // Profilo già presente (UI rimasta indietro): niente errore, la UI lo ricarica
-            if c.me.is_some() {
-                return Ok(Value::Null);
-            }
-            let me = crate::identity::Me::create(&c.db, &p.name, crate::core::now())
-                .map_err(anyhow_err(codes::INVALID_PARAMS))?;
-            c.me = Some(me);
-            crate::hub::forget_registration();
-            crate::hub::poke();
-            c.emit(events::PRESENCE_CHANGED, json!({ "self": { "hasProfile": true } }));
-            Ok(Value::Null)
-        }
         methods::FRIENDS_LIST => {
             serde_json::to_value(crate::social::friend_views(&c)).map_err(internal)
         }
@@ -724,8 +833,8 @@ async fn dispatch(core: &Shared, req: Request) -> Result<Value, RpcError> {
         }
         methods::INVITE_APPROVE => {
             let p: InviteDecision = params(req.params)?;
-            if let Some(tx) = c.approvals.remove(&p.request_id) {
-                let _ = tx.send(p.accept);
+            if let Some(a) = c.approvals.remove(&p.request_id) {
+                let _ = a.answer.send(p.accept);
             }
             Ok(Value::Null)
         }
@@ -807,6 +916,27 @@ async fn dispatch(core: &Shared, req: Request) -> Result<Value, RpcError> {
                 "effective": crate::access::effective(&c, &p.id),
                 "paired": raw.and_then(|r| r.2).is_some(),
             }))
+        }
+        methods::HOST_PENDING => {
+            let knocks: Vec<Value> = c
+                .knocks
+                .iter()
+                .filter(|(_, k)| !k.answer.is_closed())
+                .map(|(id, k)| json!({ "friendId": id, "name": k.name }))
+                .collect();
+            let requests: Vec<Value> = c
+                .approvals
+                .iter()
+                .filter(|(_, a)| !a.answer.is_closed())
+                .map(|(id, a)| json!({ "requestId": id, "name": a.name, "tag": a.tag }))
+                .collect();
+            let oldest = crate::core::now() - PLAY_INVITE_TTL_S;
+            let play: Vec<Value> = std::mem::take(&mut c.play_invites)
+                .into_iter()
+                .filter(|(_, (_, at))| *at >= oldest)
+                .map(|(id, (name, _))| json!({ "friendId": id, "name": name }))
+                .collect();
+            Ok(json!({ "knocks": knocks, "requests": requests, "playInvites": play }))
         }
         methods::HOST_GUESTS => Ok(json!({ "guests": c.guests.values().collect::<Vec<_>>() })),
         other => {

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["apps/core", "apps/ui/src-tauri", "crates/*"]
 
 [workspace.package]
-version = "1.0.0-rc.17"
+version = "1.0.0-rc.18"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/rkarmaaa/falco"
@@ -27,6 +27,8 @@ tracing-appender = "0.2"
 ed25519-dalek = "2"
 rand = "0.9"
 sha2 = "0.10"
+# Già in uso da tracing-appender: qui per il fuso orario locale
+time = { version = "0.3", default-features = false, features = ["std", "local-offset"] }
 data-encoding = "2"
 zstd = { version = "0.13", default-features = false }
 directories = "6"

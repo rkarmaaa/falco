@@ -65,6 +65,10 @@ impl Tailscale {
         Self { bin: Some(bin.into()) }
     }
 
+    pub(crate) fn bin(&self) -> Option<&std::path::Path> {
+        self.bin.as_deref()
+    }
+
     pub fn installed(&self) -> bool {
         self.bin.is_some()
     }
@@ -76,15 +80,87 @@ impl Tailscale {
 
     /// Esegue la CLI con timeout, senza finestra di console su Windows.
     pub async fn run(&self, args: &[&str]) -> Result<Vec<u8>, NetError> {
+        // `status` esce con codice ≠ 0 quando è fermo ma stampa comunque il JSON
+        Ok(self.output(args, CLI_TIMEOUT).await?.stdout)
+    }
+
+    /// Come `run` per i comandi lenti (`netcheck`, `ping`).
+    pub async fn run_for(&self, args: &[&str], timeout: Duration) -> Result<Vec<u8>, NetError> {
+        Ok(self.output(args, timeout).await?.stdout)
+    }
+
+    /// Comando che cambia lo stato (`login`, `switch`): un codice di uscita ≠ 0 è un errore, con
+    /// il motivo scritto da Tailscale. `run` lo ignora, e un login fallito risultava riuscito.
+    pub async fn run_checked(&self, args: &[&str], timeout: Duration) -> Result<(), NetError> {
+        let out = self.output(args, timeout).await?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&out.stderr);
+        let why = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("errore sconosciuto");
+        Err(NetError::Failed(why.trim().chars().take(200).collect()))
+    }
+
+    async fn output(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<std::process::Output, NetError> {
         let bin = self.bin.as_ref().ok_or(NetError::TailscaleMissing)?;
         let mut cmd = cli_command(bin);
         cmd.args(args).kill_on_drop(true);
-        let out = tokio::time::timeout(CLI_TIMEOUT, cmd.output())
-            .await
-            .map_err(|_| NetError::Timeout)??;
-        // `status` esce con codice ≠ 0 quando è fermo ma stampa comunque il JSON
-        Ok(out.stdout)
+        Ok(tokio::time::timeout(timeout, cmd.output()).await.map_err(|_| NetError::Timeout)??)
     }
+
+    /// Login che finisce nel browser: restituisce l'indirizzo da aprire e lascia la CLI in attesa
+    /// (al massimo 10 minuti). `None` se il login è già concluso.
+    pub async fn login_url(&self, server: &str) -> Result<Option<String>, NetError> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let bin = self.bin.as_ref().ok_or(NetError::TailscaleMissing)?;
+        let mut cmd = cli_command(bin);
+        cmd.args(["login", "--login-server", server])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn()?;
+        let Some(err) = child.stderr.take() else { return Ok(None) };
+        let mut lines = BufReader::new(err).lines();
+        let mut last = String::new();
+        let found = tokio::time::timeout(Duration::from_secs(30), async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(url) = auth_url(&line) {
+                    return Some(url);
+                }
+                if !line.trim().is_empty() {
+                    last = line.trim().chars().take(200).collect();
+                }
+            }
+            None
+        })
+        .await
+        .map_err(|_| NetError::Timeout)?;
+        if found.is_none() {
+            return if child.wait().await?.success() {
+                Ok(None)
+            } else {
+                Err(NetError::Failed(last))
+            };
+        }
+        tokio::spawn(async move {
+            // Si continua a leggere: con il tubo chiuso la CLI terminerebbe prima del login
+            let _ = tokio::time::timeout(Duration::from_secs(600), async {
+                while let Ok(Some(_)) = lines.next_line().await {}
+                let _ = child.wait().await;
+            })
+            .await;
+        });
+        Ok(found)
+    }
+}
+
+/// Indirizzo di accesso in una riga di `tailscale login`.
+fn auth_url(line: &str) -> Option<String> {
+    line.split_whitespace().find(|w| w.starts_with("https://")).map(str::to_owned)
 }
 
 #[derive(Deserialize)]
@@ -231,6 +307,13 @@ mod tests {
             br#"{"Node":{"ID":66005,"StableID":"nSTzF88PYt11CNTRL","Name":"x"},"UserProfile":{}}"#;
         assert_eq!(parse_whois(j).as_deref(), Some("nSTzF88PYt11CNTRL"));
         assert_eq!(parse_whois(b"no peer found"), None);
+    }
+
+    #[test]
+    fn finds_the_login_address() {
+        let url = auth_url("\thttps://headscale.example.com/register/abc");
+        assert_eq!(url.as_deref(), Some("https://headscale.example.com/register/abc"));
+        assert_eq!(auth_url("To authenticate, visit:"), None);
     }
 
     #[test]

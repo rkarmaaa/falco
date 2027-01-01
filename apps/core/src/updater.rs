@@ -1,6 +1,7 @@
 //! Aggiornamenti (ADR 0008): manifest nel formato dell'updater di Tauri, firma minisign,
 //! installazione silenziosa senza procedure manuali.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail};
@@ -102,8 +103,20 @@ pub async fn check(shared: &Shared) -> anyhow::Result<Option<Available>> {
     Ok(Some(a))
 }
 
+/// Un'installazione alla volta: due clic scaricherebbero due volte e aprirebbero due conferme.
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+
 /// Scarica, verifica e avvia l'installer silenzioso; poi il core si chiude.
 pub async fn install(shared: &Shared) -> anyhow::Result<()> {
+    if INSTALLING.swap(true, Ordering::Relaxed) {
+        bail!("aggiornamento già in corso");
+    }
+    let out = download_and_run(shared).await;
+    INSTALLING.store(false, Ordering::Relaxed);
+    out
+}
+
+async fn download_and_run(shared: &Shared) -> anyhow::Result<()> {
     if shared.lock().await.streaming {
         bail!("c'è una sessione in corso: l'aggiornamento partirà alla fine");
     }
@@ -113,7 +126,13 @@ pub async fn install(shared: &Shared) -> anyhow::Result<()> {
     let asset =
         m.platforms.get(platform_key()).context("nessun pacchetto per questo sistema")?.clone();
     let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-        Ok(ureq::get(&asset.url).call()?.body_mut().with_config().limit(512 << 20).read_to_vec()?)
+        // Una connessione morta a metà non deve restare appesa per sempre
+        let agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(20)))
+            .timeout_global(Some(Duration::from_secs(1800)))
+            .build()
+            .new_agent();
+        Ok(agent.get(&asset.url).call()?.body_mut().with_config().limit(512 << 20).read_to_vec()?)
     })
     .await??;
     let sig = m.platforms[platform_key()].signature.clone();
@@ -139,12 +158,14 @@ pub async fn install(shared: &Shared) -> anyhow::Result<()> {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        let status = cmd
-            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
-            .status()
+        cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script]);
+        // La conferma di Windows può restare aperta a lungo: fuori dal runtime, o si ferma tutto
+        let status = tokio::task::spawn_blocking(move || cmd.status())
+            .await?
             .context("installer non avviato")?;
         if !status.success() {
             let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_file(reopen_marker(&shared.lock().await.data_dir));
             bail!("aggiornamento annullato: serve confermare la richiesta di Windows");
         }
     } else {
@@ -159,12 +180,9 @@ pub async fn install(shared: &Shared) -> anyhow::Result<()> {
         let staging = parent.join(".falco-update");
         let _ = std::fs::remove_dir_all(&staging);
         std::fs::create_dir_all(&staging)?;
-        let status = std::process::Command::new("tar")
-            .arg("-xzf")
-            .arg(&file)
-            .arg("-C")
-            .arg(&staging)
-            .status()?;
+        let mut tar = std::process::Command::new("tar");
+        tar.arg("-xzf").arg(&file).arg("-C").arg(&staging);
+        let status = tokio::task::spawn_blocking(move || tar.status()).await??;
         anyhow::ensure!(status.success(), "aggiornamento non estratto");
         let new_app = std::fs::read_dir(&staging)?
             .filter_map(Result::ok)
@@ -217,12 +235,13 @@ fn busy(c: &crate::core::Core) -> bool {
         || !c.guests.is_empty()
         || c.host_available
         || c.joined.is_some()
+        || c.joining.is_some()
         || !c.knocks.is_empty()
         || c.ui_clients > 0
         || crate::invites::pairing_active()
 }
 
-/// All'avvio e ogni 6 ore; in modalità automatica installa quando non si gioca.
+/// All'avvio e ogni 6 ore (mezz'ora se il controllo non riesce); in modalità automatica installa quando non si gioca.
 pub async fn run(shared: Shared) {
     let started = SystemTime::now();
     let data_dir = shared.lock().await.data_dir.clone();
@@ -231,6 +250,7 @@ pub async fn run(shared: Shared) {
         remove_old_package(&data_dir, started);
         let mode = shared.lock().await.config.config().general.updates;
         let mut pending = false;
+        let mut failed = false;
         if mode != Updates::Off {
             match check(&shared).await {
                 Ok(Some(_)) if mode == Updates::Auto => {
@@ -241,11 +261,18 @@ pub async fn run(shared: Shared) {
                     }
                 }
                 Ok(_) => {}
-                Err(e) => tracing::info!("controllo aggiornamenti: {e:#}"),
+                Err(e) => {
+                    failed = true;
+                    tracing::info!("controllo aggiornamenti: {e:#}");
+                }
             }
         }
-        // In attesa che Falco non sia in uso: si riprova presto, altrimenti ogni 6 ore
-        let wait = if pending { 10 * 60 } else { 6 * 3600 };
+        // In attesa che Falco non sia in uso, o senza rete all'avvio: si riprova presto
+        let wait = match (pending, failed) {
+            (true, _) => 10 * 60,
+            (_, true) => 30 * 60,
+            _ => 6 * 3600,
+        };
         tokio::time::sleep(Duration::from_secs(wait)).await;
     }
 }

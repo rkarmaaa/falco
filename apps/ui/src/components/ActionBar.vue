@@ -23,10 +23,10 @@ import UiAvatar from './UiAvatar.vue';
 import UiButton from './UiButton.vue';
 import ContextMenu from './ContextMenu.vue';
 import StreamVolume from './StreamVolume.vue';
-import { core, hostApi, leaveSession, reconnectSession, setConfig, setHostAvailable } from '@/stores/core';
+import { core, hostApi, reconnectSession, setConfig, setHostAvailable } from '@/stores/core';
 import { social } from '@/stores/social';
 import { attempt } from '@/stores/errors';
-import { openModal } from '@/stores/ui';
+import { exitSession, openModal } from '@/stores/ui';
 import { setFullscreen, stage, toggleStats } from '@/stores/stage';
 import { PROFILES, applyProfile, currentProfile } from '@/stores/share';
 import type { HostProfile } from '@/ipc';
@@ -38,7 +38,7 @@ const profileNote = ref<string | null>(null);
 
 const hosting = computed(() => core.host.state === 'ready');
 const starting = computed(() => core.host.state === 'starting');
-const inSession = computed(() => core.session.phase !== 'idle');
+const inSession = computed(() => core.session.phase !== 'idle' || core.reconnecting);
 const info = computed(() => core.session.info);
 const hostFriend = computed(() => social.friends.find((f) => f.id === info.value?.friendId));
 const myDevices = computed(() => {
@@ -95,7 +95,16 @@ async function pickProfile(p: HostProfile): Promise<void> {
 // Beta su Mac: si guarda e si gioca dagli amici, condividere arriverà dopo
 const isMac = navigator.userAgent.includes('Mac');
 const stop = () => attempt(t('errors.context.stopShare'), () => setHostAvailable(false));
-const leave = () => attempt(t('errors.context.leave'), () => leaveSession());
+const leave = () => attempt(t('errors.context.leave'), exitSession);
+
+// Con qualcuno collegato si chiede conferma: un clic di troppo chiuderebbe lo stream a tutti
+const stopMenu = ref<{ x: number; y: number } | null>(null);
+function power(e: MouseEvent): void {
+  if (!hosting.value && !starting.value) return openModal('share');
+  if (!social.guests.length) return void stop();
+  const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  stopMenu.value = { x: r.left, y: r.top - 8 };
+}
 const applyInputs = () => attempt(t('errors.context.applyInputs'), () => hostApi.applyInputs());
 </script>
 
@@ -186,7 +195,7 @@ const applyInputs = () => attempt(t('errors.context.applyInputs'), () => hostApi
           {{ t(`share.profiles.${currentProfile}.name`) }}
           <ChevronUp :size="14" :stroke-width="2" aria-hidden="true" />
         </UiButton>
-        <!-- Interruttore: «Avvia» crea il link e condivide; acceso, un clic ferma -->
+        <!-- Interruttore: crea il link e condivide; in avvio si può annullare, acceso si interrompe -->
         <UiButton
           v-if="hosting"
           variant="ghost"
@@ -203,16 +212,31 @@ const applyInputs = () => attempt(t('errors.context.applyInputs'), () => hostApi
           :size="40"
           class="power"
           :class="{ on: hosting }"
-          :aria-pressed="hosting"
+          :aria-haspopup="hosting && social.guests.length ? 'menu' : undefined"
           :title="hosting ? t('bar.stopHint') : isMac ? t('bar.macHostSoon') : undefined"
-          :disabled="starting || (isMac && !hosting)"
-          @click="hosting ? stop() : openModal('share')"
+          :disabled="isMac && !hosting && !starting"
+          @click="power"
         >
           <Power :size="17" :stroke-width="2.2" aria-hidden="true" />
-          {{ hosting ? t('bar.on') : starting ? t('bar.startingShort') : t('bar.start') }}
+          {{ hosting ? t('bar.stop') : starting ? t('bar.cancelStart') : t('bar.start') }}
         </UiButton>
       </template>
     </div>
+
+    <ContextMenu v-if="stopMenu" :x="stopMenu.x" :y="stopMenu.y" :label="t('bar.stopConfirm')" @close="stopMenu = null">
+      <div class="head">
+        <strong>{{ t('bar.stopConfirm') }}</strong>
+        <span>{{ t('bar.stopWarn', { n: social.guests.length }, social.guests.length) }}</span>
+      </div>
+      <hr />
+      <button type="button" class="item" role="menuitem" @click="stopMenu = null">
+        <span class="grow">{{ t('bar.keep') }}</span>
+      </button>
+      <button type="button" class="item danger" role="menuitem" @click="(stopMenu = null), stop()">
+        <Power :size="16" :stroke-width="1.9" aria-hidden="true" />
+        <span class="grow">{{ t('bar.stop') }}</span>
+      </button>
+    </ContextMenu>
 
     <ContextMenu v-if="qualityMenu" :x="qualityMenu.x" :y="qualityMenu.y" :label="t('quality.title')" @close="qualityMenu = null">
       <div class="head">
@@ -277,7 +301,6 @@ const applyInputs = () => attempt(t('errors.context.applyInputs'), () => hostApi
   padding: 0 $sp-4 0 $sp-3;
   border-top: 1px solid $line;
   background: linear-gradient(180deg, rgba(14, 16, 28, 0.92), rgba(9, 10, 18, 0.98));
-  backdrop-filter: blur(16px);
 
   .sep {
     width: 1px;

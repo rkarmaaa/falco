@@ -42,6 +42,9 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
   return invoke<T>(cmd, args);
 }
 
+/** Cambia a ogni stream: un aggancio partito per quello di prima non tocca più lo stato. */
+let generation = 0;
+
 /** Cerca la finestra del flusso del processo e la porta dentro l'area indicata. */
 export async function attach(pid: number, rect: StageRect): Promise<void> {
   if (state.embedded || state.attaching) return;
@@ -52,18 +55,21 @@ export async function attach(pid: number, rect: StageRect): Promise<void> {
     return;
   }
   state.attaching = true;
+  const mine = ++generation;
   try {
     const ok = await invoke<boolean>('stream_attach', { pid, rect });
+    if (mine !== generation) return;
     state.embedded = ok === true;
     state.external = ok !== true;
     if (ok && state.rect) place(state.rect);
     if (ok) focusStream();
   } catch (e) {
+    if (mine !== generation) return;
     // Finestra non trovata: lo stream resta nella finestra di Moonlight; il motivo va nel report
     state.external = true;
     reportError(e, 'stream.attach');
   } finally {
-    state.attaching = false;
+    if (mine === generation) state.attaching = false;
   }
 }
 
@@ -100,14 +106,20 @@ export function conceal(): void {
   if (state.embedded) void invoke('stream_detach', { hide: true });
 }
 
-/** Fine sessione: si dimentica la finestra e si esce dallo schermo intero. */
-export async function resetStage(): Promise<void> {
-  await invoke('stream_detach', { hide: false });
-  if (state.fullscreen) await setFullscreen(false);
+/** Lo stream è finito ma ne sta arrivando un altro (cambio di qualità): il palco lo aspetta. */
+export function forgetStream(): void {
+  generation++;
   state.embedded = false;
   state.external = false;
   state.attaching = false;
   state.stats = false;
+  void invoke('stream_detach', { hide: false });
+}
+
+/** Fine sessione: si dimentica la finestra e si esce dallo schermo intero. */
+export async function resetStage(): Promise<void> {
+  forgetStream();
+  if (state.fullscreen) await setFullscreen(false);
 }
 
 // Un cambio di schermo intero alla volta: due clic ravvicinati non si accavallano

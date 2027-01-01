@@ -154,14 +154,10 @@ fn plan_with(
 
 /// PIN casuale di 4 cifre.
 pub fn new_pin() -> String {
-    let n = u16::from_be_bytes(rand_bytes()) % 10_000;
-    format!("{n:04}")
-}
-
-fn rand_bytes() -> [u8; 2] {
-    let (t, _) = falco_proto::invite::new_token();
-    let b = t.as_bytes();
-    [b[0], b[1]]
+    // Dall'hash del token, non dal suo testo: due caratteri base64 davano solo 4096 PIN possibili
+    let (_, hash) = falco_proto::invite::new_token();
+    let n = hash.get(..8).and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or_default();
+    format!("{:04}", n % 10_000)
 }
 
 /// Pairing lato ospite. Se l'host è questo PC, il core conferma anche il PIN.
@@ -363,7 +359,18 @@ pub async fn join(
                         break;
                     }
                 },
-                _ = child.wait() => break,
+                _ = child.wait() => {
+                    // Le ultime righe (motivo della fine, statistiche) possono essere ancora in coda
+                    let last = Duration::from_millis(500);
+                    while let Ok(Some(ev)) = tokio::time::timeout(last, events.recv()).await {
+                        match ev {
+                            EngineEvent::Ended { reason: r } => reason = r,
+                            EngineEvent::Summary(s) => summary = Some(s),
+                            _ => {}
+                        }
+                    }
+                    break;
+                }
                 _ = &mut stop_rx, if ending.is_none() => {
                     reason = "left".into();
                     let _ = child.kill().await;

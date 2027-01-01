@@ -17,6 +17,11 @@ use tokio::sync::broadcast;
 
 /// Quanto spesso al massimo la UI riceve `host.input`.
 const EMIT_EVERY: Duration = Duration::from_millis(250);
+/// Ogni quanto si svuota la coda: gli eventi non si perdono, si contano tutti al giro dopo.
+const POLL_EVERY: Duration = Duration::from_millis(125);
+/// Giri tra un controllo e l'altro di un posto senza controller: XInput lo cerca tra tutti i
+/// dispositivi e costa molto più di una lettura.
+const EMPTY_PAD_EVERY: u32 = 16;
 
 pub struct InputMonitor {
     stop: Arc<AtomicBool>,
@@ -74,6 +79,7 @@ fn run(stop: &AtomicBool, tx: &broadcast::Sender<Notification>) {
     let mut seen = Activity::default();
     let mut last = Activity::default();
     let mut last_emit = Instant::now();
+    let mut round = 0u32;
     while !stop.load(Ordering::Relaxed) {
         if let Some(h) = &hook {
             while let Ok(ev) = h.try_recv() {
@@ -90,7 +96,8 @@ fn run(stop: &AtomicBool, tx: &broadcast::Sender<Notification>) {
         }
         if let Some(x) = &pads {
             for i in 0..4 {
-                if excluded[i] {
+                let empty = packets[i].is_none();
+                if excluded[i] || (empty && !round.is_multiple_of(EMPTY_PAD_EVERY)) {
                     continue;
                 }
                 let now = x.get_state(i as u32).ok().map(|s| s.raw.dwPacketNumber);
@@ -114,7 +121,8 @@ fn run(stop: &AtomicBool, tx: &broadcast::Sender<Notification>) {
             seen = Activity::default();
             last_emit = Instant::now();
         }
-        std::thread::sleep(Duration::from_millis(30));
+        round = round.wrapping_add(1);
+        std::thread::sleep(POLL_EVERY);
     }
 }
 

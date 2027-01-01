@@ -156,6 +156,8 @@ export function createMockTransport(): Transport {
       endSession('left');
       return null;
     },
+    'host.pending': () => ({ knocks: [], requests: [], playInvites: [] }),
+    'friend.notify': () => null,
     'host.guests': () => ({ guests: structuredClone(guests) }),
     'host.kick': ({ id }: { id: string }) => {
       guests.splice(guests.findIndex((g) => g.friendId === id), 1);

@@ -27,6 +27,35 @@ pub struct ActiveGuest {
     pub misses: u8,
 }
 
+/// Richiesta «bussa» in attesa di una risposta dell'host.
+pub struct Knock {
+    pub name: String,
+    pub answer: oneshot::Sender<bool>,
+}
+
+/// Chiude la richiesta quando chi bussa smette di aspettare, comunque vada (risposta, tempo
+/// scaduto, connessione caduta): l'avviso sparisce dalla finestra.
+struct KnockGuard {
+    shared: Shared,
+    friend_id: String,
+}
+
+impl Drop for KnockGuard {
+    fn drop(&mut self) {
+        let (shared, id) = (self.shared.clone(), std::mem::take(&mut self.friend_id));
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let mut c = shared.lock().await;
+                // Ha bussato di nuovo nel frattempo: la richiesta aperta è quella nuova
+                if c.knocks.get(&id).is_none_or(|k| k.answer.is_closed()) {
+                    c.knocks.remove(&id);
+                    c.emit(events::SESSION_KNOCK_ENDED, json!({ "friendId": id }));
+                }
+            });
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", tag = "result")]
 pub enum KnockAnswer {
@@ -81,49 +110,15 @@ fn local_time() -> (u8, u16) {
     (((days + 3).rem_euclid(7)) as u8, minute)
 }
 
+/// Scostamento dall'UTC adesso. Letto ogni volta dal sistema (ora legale e viaggi compresi), senza
+/// avviare PowerShell o `date`.
 fn local_offset_s() -> i64 {
-    // Scostamento dall'UTC letto dal sistema; 0 se non disponibile
     std::env::var("FALCO_TZ_OFFSET_MIN")
         .ok()
         .and_then(|v| v.parse::<i64>().ok())
         .map(|m| m * 60)
-        .unwrap_or_else(system_offset_s)
-}
-
-#[cfg(windows)]
-fn system_offset_s() -> i64 {
-    // Una sola volta per esecuzione: prima partiva PowerShell (con un lampo di finestra) a ogni
-    // controllo dei permessi
-    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *OFFSET.get_or_init(read_offset_s)
-}
-
-#[cfg(windows)]
-fn read_offset_s() -> i64 {
-    use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "[int][TimeZoneInfo]::Local.GetUtcOffset([DateTime]::Now).TotalMinutes",
-        ])
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output();
-    out.ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<i64>().ok())
-        .map(|m| m * 60)
-        .unwrap_or(0)
-}
-
-#[cfg(not(windows))]
-fn system_offset_s() -> i64 {
-    let out = std::process::Command::new("date").arg("+%z").output();
-    out.ok()
-        .and_then(|o| {
-            let s = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-            let sign = if s.starts_with('-') { -1 } else { 1 };
-            let n: i64 = s.trim_start_matches(['+', '-']).parse().ok()?;
-            Some(sign * ((n / 100) * 3600 + (n % 100) * 60))
+        .or_else(|| {
+            time::UtcOffset::current_local_offset().ok().map(|o| i64::from(o.whole_seconds()))
         })
         .unwrap_or(0)
 }
@@ -317,20 +312,24 @@ async fn hosting_ready(shared: &Shared) -> bool {
     false
 }
 
+/// Posti finiti? Chi risulta già dentro (rientro dopo un cambio di qualità o un crash) ha il suo.
+fn is_full(c: &Core, friend_id: &str) -> bool {
+    !c.guests.contains_key(friend_id)
+        && c.guests.len() >= usize::from(c.config.config().host.max_guests)
+}
+
 /// Un amico bussa (§7 «Bussare»): controlli dell'host e, se serve, approvazione.
 pub async fn knock(shared: &Shared, friend_id: &str) -> KnockAnswer {
     let declined = |r: &str| KnockAnswer::Declined { reason: r.to_owned() };
     if !hosting_ready(shared).await {
         return declined("not-hosting");
     }
-    let (perms, name, full, timeout, free) = {
+    let (mut perms, name, full, timeout_s, free) = {
         let c = shared.lock().await;
         let Some(p) = effective(&c, friend_id) else { return declined("unknown") };
         let name = c.db.friend(friend_id).ok().flatten().map(|f| f.name).unwrap_or_default();
         let cfg = c.config.config();
-        // Chi risulta già dentro (rientro dopo un cambio di qualità o un crash) ha il suo posto
-        let full =
-            !c.guests.contains_key(friend_id) && c.guests.len() >= usize::from(cfg.host.max_guests);
+        let full = is_full(&c, friend_id);
         let free = enters_freely(&c, friend_id, &p);
         (p, name, full, cfg.host.knock_timeout_s, free)
     };
@@ -346,17 +345,18 @@ pub async fn knock(shared: &Shared, friend_id: &str) -> KnockAnswer {
     }
     if !free {
         let (tx, rx) = oneshot::channel();
+        let guard = KnockGuard { shared: shared.clone(), friend_id: friend_id.to_owned() };
         {
             let mut c = shared.lock().await;
-            c.knocks.insert(friend_id.to_owned(), tx);
+            c.knocks.insert(friend_id.to_owned(), Knock { name: name.clone(), answer: tx });
             c.emit(events::SESSION_KNOCK, json!({ "friendId": friend_id, "name": name }));
             c.notify_user(
                 &format!("{name} vuole entrare"),
                 "Apri Falco per accettare o rifiutare.",
             );
         }
-        let answer = tokio::time::timeout(Duration::from_secs(u64::from(timeout)), rx).await;
-        shared.lock().await.knocks.remove(friend_id);
+        let answer = tokio::time::timeout(Duration::from_secs(u64::from(timeout_s)), rx).await;
+        drop(guard);
         match answer {
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => return declined("declined"),
@@ -365,6 +365,19 @@ pub async fn knock(shared: &Shared, friend_id: &str) -> KnockAnswer {
     }
     {
         let mut c = shared.lock().await;
+        // Durante l'attesa possono essere entrati altri, o la condivisione essere finita
+        if c.host.api().is_none() {
+            return declined("not-hosting");
+        }
+        if is_full(&c, friend_id) {
+            return declined("full");
+        }
+        // E l'amico può essere stato rimosso, o i suoi permessi cambiati
+        perms = match effective(&c, friend_id) {
+            Some(p) if p.view => p,
+            Some(_) => return declined("no-access"),
+            None => return declined("unknown"),
+        };
         c.guests.insert(
             friend_id.to_owned(),
             ActiveGuest {
@@ -382,10 +395,12 @@ pub async fn knock(shared: &Shared, friend_id: &str) -> KnockAnswer {
     KnockAnswer::Accepted { permissions: Box::new(perms) }
 }
 
-/// L'ospite ha lasciato la sessione: chi non entra da solo torna bloccato.
+/// L'ospite ha lasciato la sessione: chi non entra da solo torna bloccato. Vale anche per chi
+/// stava ancora bussando e ci ha ripensato.
 pub async fn leave(shared: &Shared, friend_id: &str) {
     {
         let mut c = shared.lock().await;
+        c.knocks.remove(friend_id);
         c.guests.remove(friend_id);
         emit_guests(&mut c);
     }
@@ -584,9 +599,15 @@ async fn drop_lost_guests(shared: &Shared) {
 pub fn emit_guests(c: &mut Core) {
     let list: Vec<&ActiveGuest> = c.guests.values().collect();
     c.emit(events::HOST_GUESTS, json!({ "guests": list }));
-    // Il monitor degli input gira solo con ospiti che possono usare almeno un dispositivo
+    sync_input_monitor(c);
+}
+
+/// Il monitor degli input gira solo con la finestra aperta (è lei che accende le icone) e con
+/// ospiti che possono usare almeno un dispositivo.
+pub fn sync_input_monitor(c: &mut Core) {
     let i = c.host.inputs;
-    let wanted = !c.guests.is_empty() && (i.keyboard || i.mouse || i.controller);
+    let wanted =
+        c.ui_clients > 0 && !c.guests.is_empty() && (i.keyboard || i.mouse || i.controller);
     if wanted && c.input_monitor.is_none() {
         c.input_monitor = Some(crate::input_monitor::InputMonitor::start(c.event_sender()));
     } else if !wanted {
@@ -680,6 +701,13 @@ mod tests {
         assert!(!guest_gone(&mut g, &says(Some(true))));
         assert!((1..GUEST_MISSES).all(|_| !guest_gone(&mut g, &says(Some(false)))));
         assert!(guest_gone(&mut g, &says(Some(false))));
+    }
+
+    #[test]
+    fn offset_comes_from_the_system() {
+        // Da −12 a +14 ore: basta che il sistema risponda con un valore sensato
+        assert!((-43_200..=50_400).contains(&super::local_offset_s()));
+        assert!(time::UtcOffset::current_local_offset().is_ok());
     }
 
     #[test]

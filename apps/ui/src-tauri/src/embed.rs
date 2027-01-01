@@ -83,6 +83,24 @@ mod win32 {
         (s.stream, s.others, s.classes)
     }
 
+    /// Il processo è ancora in esecuzione?
+    pub fn running(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        // SAFETY: handle aperto qui, controllato e chiuso una volta sola
+        unsafe {
+            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+            CloseHandle(h);
+            alive
+        }
+    }
+
     pub fn hide(hwnd: isize) {
         // SAFETY: ShowWindow su un HWND non valido fallisce senza effetti
         unsafe { ShowWindow(hwnd as HWND, SW_HIDE) };
@@ -174,7 +192,7 @@ mod win32 {
     }
 }
 
-/// Aspetta la finestra del flusso di `pid` e la incorpora. `false` se non compare.
+/// Aspetta la finestra del flusso di `pid` e la incorpora. `false` se il processo si chiude prima.
 #[tauri::command]
 pub async fn stream_attach(
     window: WebviewWindow,
@@ -197,6 +215,10 @@ pub async fn stream_attach(
                 return Ok(true);
             }
             seen = classes;
+            // Sessione già finita (rifiuto, «Esci»): niente da incorporare e nessun errore da dare
+            if !win32::running(pid) {
+                return Ok(false);
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         Err(format!("finestra del flusso non trovata (finestre di Moonlight: {seen:?})"))

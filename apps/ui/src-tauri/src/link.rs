@@ -25,8 +25,15 @@ fn timeout_for(method: &str) -> Duration {
     match method {
         // Presenza dell'amico, condivisione in avvio (30 s) e risposta dell'host al bussare (30 s)
         "session.join" => Duration::from_secs(180),
-        // Download e verifica dell'installer
-        "update.install" => Duration::from_secs(300),
+        // Download dell'installer e conferma di Windows: il core rinuncia da solo dopo mezz'ora
+        "update.install" => Duration::from_secs(1900),
+        // Download del client di rete e conferma di sistema
+        "tailscale.install" => Duration::from_secs(600),
+        // Prove di rete in sequenza: percorso, porte, banda verso un amico
+        "net.runDoctor" | "host.recommend" => Duration::from_secs(90),
+        // Passano da Internet o dal PC dell'amico
+        "invite.create" | "tailscale.setOAuth" | "update.check" | "friend.remove"
+        | "friend.block" | "friend.notify" => Duration::from_secs(30),
         // Login di Tailscale alla rete Falco e richieste al Falco Hub
         "net.joinFalco" | "net.loginHeadscale" => Duration::from_secs(90),
         m if m.starts_with("hub.") => Duration::from_secs(30),
@@ -193,6 +200,9 @@ mod tests {
         assert!(timeout_for("session.join") >= Duration::from_secs(150));
         assert!(timeout_for("update.install") > CALL_TIMEOUT);
         assert!(timeout_for("hub.takeInvite") > CALL_TIMEOUT);
+        assert!(timeout_for("net.runDoctor") >= Duration::from_secs(60));
+        assert!(timeout_for("tailscale.install") >= Duration::from_secs(300));
+        assert!(timeout_for("friend.remove") > CALL_TIMEOUT);
         assert_eq!(timeout_for("state.snapshot"), CALL_TIMEOUT);
     }
 }

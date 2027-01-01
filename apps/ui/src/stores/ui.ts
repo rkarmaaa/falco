@@ -1,8 +1,8 @@
 // Modali dell'app: uno alla volta, apribili da qualsiasi vista o componente.
 import { reactive, readonly } from 'vue';
 import { acceptFinished, acceptFriend, acceptInvite, findInviteLink, redeemStream, resetAccept, social, takeInvite } from './social';
-import { beginLink, endLink, joinFriend } from './core';
-import { attempt, reportError } from './errors';
+import { beginLink, core, endLink, ensureFree, joinFriend, leaveSession } from './core';
+import { attempt, isCancelled, reportError } from './errors';
 import { isRpcError } from '@/ipc';
 import { i18n } from '@/i18n';
 
@@ -16,7 +16,10 @@ interface AcceptTarget {
   auto: boolean;
 }
 
-const state = reactive<{ modal: Modal; accept: AcceptTarget; addFriendText: string }>({
+export type SettingsTab = 'profile' | 'network' | 'advanced' | 'about';
+
+const state = reactive<{ modal: Modal; accept: AcceptTarget; addFriendText: string; settingsTab: SettingsTab }>({
+  settingsTab: 'profile',
   modal: null,
   accept: { link: null, auto: false },
   addFriendText: '',
@@ -27,6 +30,17 @@ export const ui = readonly(state);
 export function openModal(m: Exclude<Modal, 'accept' | null>, addFriendText = ''): void {
   state.addFriendText = addFriendText;
   state.modal = m;
+}
+
+/** Scheda delle Impostazioni da mostrare (la sezione si apre da chi chiama). */
+export function showSettings(tab: SettingsTab): void {
+  state.settingsTab = tab;
+}
+
+/** «Esci»: vale anche mentre si collega o si bussa, quando la sessione non c'è ancora. */
+export async function exitSession(): Promise<void> {
+  if (core.session.phase === 'linking') resetAccept();
+  else await leaveSession();
 }
 
 export function closeModal(): void {
@@ -53,13 +67,19 @@ type Host = { id: string; name: string };
  */
 async function linkAndJoin(invite: string, host: Host): Promise<void> {
   const context = t('errors.context.join', { name: host.name });
+  try {
+    ensureFree();
+  } catch (e) {
+    reportError(e, context, { name: host.name });
+    return;
+  }
   beginLink(host.id, host.name);
   try {
     await acceptInvite(invite);
     await acceptFinished();
   } catch (e) {
     endLink();
-    reportError(e, context, { name: host.name });
+    if (!isCancelled(e)) reportError(e, context, { name: host.name });
     return;
   } finally {
     resetAccept();
@@ -81,7 +101,7 @@ async function joinOrRelink(invite: string, host: Host): Promise<void> {
       return;
     } catch (e) {
       if (!needsRelink(e)) {
-        reportError(e, t('errors.context.join', { name: host.name }), { name: host.name });
+        if (!isCancelled(e)) reportError(e, t('errors.context.join', { name: host.name }), { name: host.name });
         return;
       }
     }

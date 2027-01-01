@@ -4,6 +4,7 @@ import { onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import UiSegmented from './UiSegmented.vue';
 import UiSwitch from './UiSwitch.vue';
+import { attempt } from '@/stores/errors';
 import { rpc, type Permissions, type Role } from '@/ipc';
 
 const props = defineProps<{ friendId: string }>();
@@ -28,22 +29,23 @@ async function load(): Promise<void> {
   paired.value = r.paired;
 }
 
+// Solo su scelta dell'utente: un ruolo scaduto mostrato qui non deve essere riassegnato
 async function setRole(r: Role): Promise<void> {
+  if (r === role.value) return;
+  role.value = r;
   // Nuovo ruolo: si azzerano le modifiche granulari
-  await rpc('friend.setPermissions', { id: props.friendId, role: r, overrides: {} });
+  await attempt(t('perms.title'), () => rpc('friend.setPermissions', { id: props.friendId, role: r, overrides: {} }));
   await load();
 }
 
 async function setOverride(key: keyof Permissions, value: boolean | number): Promise<void> {
-  const r = await rpc<Loaded>('friend.getPermissions', { id: props.friendId });
-  const overrides = { ...(r.overrides ?? {}), [key]: value };
-  await rpc('friend.setPermissions', { id: props.friendId, overrides });
+  await attempt(t('perms.title'), async () => {
+    const r = await rpc<Loaded>('friend.getPermissions', { id: props.friendId });
+    await rpc('friend.setPermissions', { id: props.friendId, overrides: { ...(r.overrides ?? {}), [key]: value } });
+  });
   await load();
 }
 
-watch(role, (r, old) => {
-  if (old && r !== eff.value?.role) void setRole(r);
-});
 watch(() => props.friendId, load);
 onMounted(load);
 </script>
@@ -51,7 +53,7 @@ onMounted(load);
 <template>
   <section v-if="eff" class="perms">
     <h3 class="label">{{ $t('perms.title') }}</h3>
-    <UiSegmented v-model="role" :label="$t('invite.role')" :options="roles" />
+    <UiSegmented :model-value="role" :label="$t('invite.role')" :options="roles" @update:model-value="setRole" />
     <UiSwitch :model-value="eff.autoJoin" :label="$t('perms.autoJoin')" @update:model-value="setOverride('autoJoin', $event)" />
     <UiSwitch :model-value="eff.keyboard" :label="$t('perms.keyboard')" @update:model-value="setOverride('keyboard', $event)" />
     <UiSwitch :model-value="eff.mouse" :label="$t('perms.mouse')" @update:model-value="setOverride('mouse', $event)" />

@@ -39,15 +39,27 @@ pub struct Created {
     pub tailscale_shared: bool,
 }
 
+/// Credenziali OAuth presenti: lette dal portachiavi una volta, poi tenute qui. Lo stato del core
+/// le chiede a ogni apertura della finestra e non può aspettare il portachiavi.
+static OAUTH_CONFIGURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn oauth_configured() -> bool {
-    matches!(crate::secrets::get(OAUTH_ID), Ok(Some(_)))
+    OAUTH_CONFIGURED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Bloccante: legge il portachiavi.
+pub fn read_oauth() {
+    let found = matches!(crate::secrets::get(OAUTH_ID), Ok(Some(_)));
+    OAUTH_CONFIGURED.store(found, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn set_oauth(client_id: &str, secret: &str) -> anyhow::Result<()> {
     // Verifica subito le credenziali prima di salvarle
     TailscaleApi::login(client_id, secret).context("credenziali OAuth non valide")?;
     crate::secrets::set(OAUTH_ID, client_id)?;
-    crate::secrets::set(OAUTH_SECRET, secret)
+    crate::secrets::set(OAUTH_SECRET, secret)?;
+    OAUTH_CONFIGURED.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
 }
 
 fn api() -> anyhow::Result<Option<TailscaleApi>> {
@@ -153,18 +165,28 @@ pub fn preview(link: &str) -> anyhow::Result<serde_json::Value> {
     }))
 }
 
+/// Richiesta di un invito a più usi in attesa dell'host.
+pub struct Approval {
+    pub name: String,
+    pub tag: String,
+    pub answer: oneshot::Sender<bool>,
+}
+
 /// Richiesta di ingresso da approvare (inviti a più usi).
 pub async fn ask_host(core: &Shared, name: &str, tag: &str) -> bool {
     let (tx, rx) = oneshot::channel();
     let id = invite::new_token().1[..12].to_owned();
     {
         let mut c = core.lock().await;
-        c.approvals.insert(id.clone(), tx);
+        let wait = Approval { name: name.to_owned(), tag: tag.to_owned(), answer: tx };
+        c.approvals.insert(id.clone(), wait);
         c.emit(events::INVITE_REQUEST, json!({ "requestId": id, "name": name, "tag": tag }));
         c.notify_user(&format!("{name} vuole unirsi"), "Apri Falco per accettare o rifiutare.");
     }
     let ok = matches!(tokio::time::timeout(Duration::from_secs(60), rx).await, Ok(Ok(true)));
-    core.lock().await.approvals.remove(&id);
+    let mut c = core.lock().await;
+    c.approvals.remove(&id);
+    c.emit(events::INVITE_REQUEST_ENDED, json!({ "requestId": id }));
     ok
 }
 

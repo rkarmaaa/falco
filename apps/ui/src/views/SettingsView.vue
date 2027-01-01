@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // Impostazioni: la UI è solo un editor di config.toml (§15). Salvataggio automatico.
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { Github, Globe, RefreshCw } from 'lucide-vue-next';
 import UiSegmented from '@/components/UiSegmented.vue';
@@ -13,14 +13,14 @@ import SettingsForm from '@/components/SettingsForm.vue';
 import UiPage from '@/components/UiPage.vue';
 import { core, setConfig, setStatus } from '@/stores/core';
 import { clearAvatar, rename, setAvatar, social } from '@/stores/social';
+import { showSettings, ui, type SettingsTab as Tab } from '@/stores/ui';
 import { isRpcError, rpc, type DoctorCheck, type Status } from '@/ipc';
 
-type Tab = 'profile' | 'network' | 'advanced' | 'about';
 const tabs: Tab[] = ['profile', 'network', 'advanced', 'about'];
 const soon: Partial<Record<Tab, string>> = {};
 
 const { t } = useI18n();
-const tab = ref<Tab>('profile');
+const tab = computed(() => ui.settingsTab);
 const saved = ref(false);
 
 async function save(key: string, value: unknown): Promise<void> {
@@ -88,7 +88,10 @@ async function exportConfig(): Promise<void> {
 
 const importMsg = ref<{ ok: boolean; text: string } | null>(null);
 async function importConfig(e: Event): Promise<void> {
-  const f = (e.target as HTMLInputElement).files?.[0];
+  const input = e.target as HTMLInputElement;
+  const f = input.files?.[0];
+  // Così lo stesso file, corretto, si può scegliere di nuovo
+  input.value = '';
   if (!f) return;
   try {
     await rpc('config.import', { text: await f.text() });
@@ -100,20 +103,21 @@ async function importConfig(e: Event): Promise<void> {
 
 const update = ref<{ available: { version: string; notes: string } | null; current: string; enabled: boolean } | null>(null);
 const updating = ref(false);
-// Dal pulsante in alto: controlla e mostra il risultato in «Info»
+// Il core può averla già trovata: si installa senza dover premere «Controlla»
+const newVersion = computed(() => update.value?.available?.version ?? (update.value ? undefined : core.snapshot?.update));
 const checking = ref(false);
-async function checkFromHeader(): Promise<void> {
+
+async function checkUpdate(): Promise<void> {
+  showSettings('about');
   checking.value = true;
+  importMsg.value = null;
   try {
-    await checkUpdate();
-    tab.value = 'about';
+    update.value = await rpc('update.check');
+  } catch (err) {
+    importMsg.value = { ok: false, text: isRpcError(err) ? err.message : t('connect.genericError') };
   } finally {
     checking.value = false;
   }
-}
-
-async function checkUpdate(): Promise<void> {
-  update.value = await rpc('update.check');
 }
 async function installUpdate(): Promise<void> {
   updating.value = true;
@@ -153,15 +157,22 @@ async function runDoctor(): Promise<void> {
   running.value = true;
   try {
     checks.value = (await rpc<{ checks: DoctorCheck[] }>('net.runDoctor')).checks;
+  } catch (err) {
+    importMsg.value = { ok: false, text: isRpcError(err) ? err.message : t('connect.genericError') };
   } finally {
     running.value = false;
   }
 }
 
-function openTab(next: Tab): void {
-  tab.value = next;
-  if (next === 'network' && checks.value.length === 0) void runDoctor();
-}
+// La scheda si sceglie anche da fuori (pillola della rete, aggiornamento)
+watch(
+  tab,
+  (next) => {
+    importMsg.value = null;
+    if (next === 'network' && checks.value.length === 0 && !running.value) void runDoctor();
+  },
+  { immediate: true },
+);
 </script>
 
 <template>
@@ -180,7 +191,7 @@ function openTab(next: Tab): void {
         :class="{ spinning: checking }"
         :title="$t('update.check')"
         :aria-label="$t('update.check')"
-        @click="checkFromHeader"
+        @click="checkUpdate"
       >
         <RefreshCw :size="17" :stroke-width="1.75" aria-hidden="true" />
       </UiButton>
@@ -198,7 +209,7 @@ function openTab(next: Tab): void {
         class="tab"
         :class="{ active: tab === id }"
         :aria-selected="tab === id"
-        @click="openTab(id)"
+        @click="showSettings(id)"
       >
         {{ $t(`settings.tabs.${id}`) }}
       </button>
@@ -248,6 +259,7 @@ function openTab(next: Tab): void {
             {{ running ? $t('doctor.running') : $t('doctor.rerun') }}
           </UiButton>
         </div>
+        <p v-if="running" class="muted" role="status">{{ $t('doctor.wait') }}</p>
         <ul class="doctor">
           <DiagnosticRow v-for="(c, i) in checks" :key="c.id + i" :check="c" />
         </ul>
@@ -300,9 +312,9 @@ function openTab(next: Tab): void {
         <p>{{ $t('settings.version', { version: core.snapshot?.version ?? '–', milestone: core.snapshot?.milestone ?? '–' }) }}</p>
         <p class="muted">{{ $t('settings.license') }}</p>
         <div class="io">
-          <UiButton variant="secondary" :size="32" @click="checkUpdate">{{ $t('update.check') }}</UiButton>
-          <UiButton v-if="update?.available" variant="primary" :size="32" :disabled="updating" @click="installUpdate">
-            {{ updating ? $t('update.installing') : $t('update.installVersion', { version: update.available.version }) }}
+          <UiButton variant="secondary" :size="32" :disabled="checking" @click="checkUpdate">{{ checking ? $t('update.checking') : $t('update.check') }}</UiButton>
+          <UiButton v-if="newVersion" variant="primary" :size="32" :disabled="updating" @click="installUpdate">
+            {{ updating ? $t('update.installing') : $t('update.installVersion', { version: newVersion }) }}
           </UiButton>
         </div>
         <p v-if="update && !update.enabled" class="muted">{{ $t('update.disabled') }}</p>

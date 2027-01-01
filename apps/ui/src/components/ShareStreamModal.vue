@@ -36,6 +36,7 @@ const roles = computed(() => (['spettatore', 'giocatore', 'copilota', 'fidato'] 
 async function create(): Promise<void> {
   busy.value = true;
   error.value = null;
+  uses.value = Math.min(10, Math.max(1, Math.round(Number(uses.value)) || 1));
   try {
     link.value = (await shareStream(role.value, Number(validity.value), uses.value)).url;
     // Un solo clic: il link è pronto e la condivisione parte da sola
@@ -50,6 +51,8 @@ async function create(): Promise<void> {
 }
 
 onMounted(() => void create());
+
+const validityLabel = computed(() => t({ '1': 'invite.hours1', '24': 'invite.hours24', '168': 'invite.days7' }[validity.value]));
 
 async function copy(): Promise<void> {
   if (!link.value || !(await copyText(link.value))) return;
@@ -98,6 +101,8 @@ async function copy(): Promise<void> {
           {{ copied ? $t('invite.copied') : $t('invite.copy') }}
         </UiButton>
       </div>
+      <p class="note">{{ $t('stream.summary', { role: $t(`role.${role}`), validity: validityLabel, n: uses }, uses) }}</p>
+      <PermissionList :permissions="presets[role]" />
       <p class="warn">{{ $t('stream.secret') }}</p>
     </template>
 

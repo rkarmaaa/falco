@@ -12,7 +12,7 @@ use falco_proto::ipc::{NetworkSummary, Notification, StateSnapshot, TailscaleSta
 use falco_store::config::{Config, Language, Status as CfgStatus};
 use falco_store::{ConfigFile, Db};
 use serde_json::json;
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
 pub const MILESTONE: &str = "M6";
 
@@ -79,6 +79,36 @@ fn status_str(s: Status) -> &'static str {
     }
 }
 
+/// Lettura del portachiavi, che su macOS può fermarsi a chiedere la password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Keychain {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+/// Annullamento di un ingresso non ancora diventato uno stream.
+#[derive(Default)]
+pub struct JoinCancel {
+    asked: std::sync::atomic::AtomicBool,
+    wake: tokio::sync::Notify,
+}
+
+impl JoinCancel {
+    pub fn cancel(&self) {
+        self.asked.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.wake.notify_one();
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.asked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub async fn wait(&self) {
+        self.wake.notified().await;
+    }
+}
+
 pub type Shared = Arc<Mutex<Core>>;
 type Notify = Box<dyn Fn(TrayUpdate) + Send + Sync>;
 
@@ -99,16 +129,25 @@ pub struct Core {
     pub live: std::collections::HashMap<String, crate::social::Live>,
     /// Finestre collegate all'IPC: decide la frequenza di aggiornamento.
     pub ui_clients: usize,
+    /// C'è almeno una finestra: chi serve solo alla finestra dorme finché è falso.
+    ui_open: watch::Sender<bool>,
+    pub keychain: watch::Sender<Keychain>,
+    /// Si sta condividendo: il controllo del motore dorme finché è falso.
+    hosting: watch::Sender<bool>,
     /// Sveglia il ciclo di presenza (aggiornamento immediato).
     pub poke: Arc<tokio::sync::Notify>,
     /// Richieste in attesa di approvazione dell'host.
-    pub approvals: std::collections::HashMap<String, tokio::sync::oneshot::Sender<bool>>,
+    pub approvals: std::collections::HashMap<String, crate::invites::Approval>,
     /// Ospiti collegati alla sessione che ospito.
     pub guests: std::collections::HashMap<String, crate::access::ActiveGuest>,
     /// Espulsi: anche chi entra da solo deve farsi riaccettare.
     pub kicked: std::collections::HashSet<String>,
     /// Richieste «bussa» in attesa di risposta.
-    pub knocks: std::collections::HashMap<String, tokio::sync::oneshot::Sender<bool>>,
+    pub knocks: std::collections::HashMap<String, crate::access::Knock>,
+    /// Inviti a giocare arrivati a finestra chiusa (ID → nome e ora), consegnati quando si apre.
+    pub play_invites: std::collections::HashMap<String, (String, i64)>,
+    /// Ingresso da un amico in corso (bussa, collegamento): si può annullare.
+    pub joining: Option<Arc<JoinCancel>>,
     /// Sessione da ospite in corso: ID dell'amico che ospita.
     pub joined: Option<String>,
     /// «Esco» ancora in viaggio verso l'host appena lasciato.
@@ -157,15 +196,9 @@ impl Core {
         notify_tray: Notify,
     ) -> anyhow::Result<Self> {
         let db = Db::open(db_path)?;
-        let mut config = config;
         // Già noto per questo eseguibile di Sunshine: si parte subito con il filtro per ospite
         let per_client = crate::host::Host::engine_fingerprint().is_some_and(|fp| {
             db.meta("sunshine-per-client").ok().flatten() == Some(format!("{fp}:true"))
-        });
-        migrate_provider(&mut config, &db);
-        let me = crate::identity::Me::load(&db).unwrap_or_else(|e| {
-            tracing::error!("identità non caricata: {e:#}");
-            None
         });
         Ok(Self {
             config,
@@ -181,14 +214,19 @@ impl Core {
             session: None,
             session_stop: None,
             last_self_ips: Vec::new(),
-            me,
+            me: None,
             live: std::collections::HashMap::new(),
             ui_clients: 0,
+            ui_open: watch::channel(false).0,
+            keychain: watch::channel(Keychain::Loading).0,
+            hosting: watch::channel(false).0,
             poke: Arc::new(tokio::sync::Notify::new()),
             approvals: std::collections::HashMap::new(),
             guests: std::collections::HashMap::new(),
             kicked: std::collections::HashSet::new(),
             knocks: std::collections::HashMap::new(),
+            play_invites: std::collections::HashMap::new(),
+            joining: None,
             joined: None,
             leaving: None,
             user_available: false,
@@ -222,6 +260,15 @@ impl Core {
         );
     }
 
+    /// Una finestra si è collegata o scollegata.
+    pub fn ui_changed(&mut self, connected: bool) {
+        self.ui_clients =
+            if connected { self.ui_clients + 1 } else { self.ui_clients.saturating_sub(1) };
+        self.ui_open.send_replace(self.ui_clients > 0);
+        // Le icone degli input si vedono solo nella finestra
+        crate::access::sync_input_monitor(self);
+    }
+
     pub fn live_remove(&mut self, id: &str) {
         self.live.remove(id);
     }
@@ -248,11 +295,7 @@ impl Core {
             language: self.config.config().general.language,
             status: self.status(),
             host_available: self.host_available,
-            playing: crate::social::friend_views(self)
-                .into_iter()
-                .filter(|f| f.state == crate::social::FriendLiveState::Playing)
-                .map(|f| (f.id, f.name))
-                .collect(),
+            playing: crate::social::playing(self),
             update: self.update.as_ref().map(|u| u.version.clone()),
         });
     }
@@ -287,6 +330,7 @@ impl Core {
             has_profile: self.me.is_some(),
             oauth_configured: crate::invites::oauth_configured(),
             session: self.session.clone(),
+            update: self.update.as_ref().map(|u| u.version.clone()),
         }
     }
 
@@ -298,6 +342,7 @@ impl Core {
     }
 
     fn publish_host(&self) {
+        self.hosting.send_replace(self.host_available);
         self.emit(events::HOST_STATE, serde_json::to_value(&self.host.state).unwrap_or_default());
         self.emit(
             events::PRESENCE_CHANGED,
@@ -389,8 +434,24 @@ impl Core {
     }
 }
 
-/// «Disponibile»: avvia o ferma Sunshine e segue l'avvio fino a «pronto».
+/// «Disponibile»: avvia o ferma Sunshine e segue l'avvio fino a «pronto». Gira in un'attività sua:
+/// se chi la chiede smette di aspettare (timeout, connessione chiusa), l'avvio arriva comunque in
+/// fondo invece di restare per sempre «in avvio».
 pub async fn set_available(shared: Shared, available: bool) {
+    let task = tokio::spawn(async move {
+        if apply_available(&shared, available).await {
+            apply_available(&shared, false).await;
+            apply_available(&shared, true).await;
+        }
+    });
+    if let Err(e) = task.await {
+        tracing::error!("condivisione: {e}");
+    }
+}
+
+/// Un solo passaggio di [`set_available`]; vero se il motore va riavviato subito.
+async fn apply_available(shared: &Shared, available: bool) -> bool {
+    use crate::host::HostState;
     let mut c = shared.lock().await;
     c.host_available = available;
     if !available {
@@ -398,19 +459,46 @@ pub async fn set_available(shared: Shared, available: bool) {
         c.guests.clear();
         crate::access::emit_guests(&mut c);
         c.publish_host();
-        return;
+        return false;
+    }
+    let alive = c.host.alive();
+    match c.host.state {
+        // Già attivo (due clic, tray e finestra insieme): chi è collegato resta collegato
+        HostState::Ready if alive => {
+            c.publish_host();
+            return false;
+        }
+        HostState::Starting => {
+            drop(c);
+            wait_started(shared).await;
+            return false;
+        }
+        _ => {}
+    }
+    let epoch = c.host.begin();
+    c.publish_host();
+    if !c.host.gpu_known() {
+        // PowerShell: circa un secondo, mai con il core bloccato
+        drop(c);
+        let gpu = tokio::task::spawn_blocking(falco_engines::sunshine::detect_gpu).await.ok();
+        c = shared.lock().await;
+        c.host.set_gpu(gpu);
+        if c.host.epoch != epoch {
+            return false;
+        }
     }
     let cfg = c.config.config().clone();
     let inputs = crate::access::wanted_inputs(&c);
     if let Err(e) = c.host.start(&cfg, inputs).await {
+        // `stop` prima: un processo a metà avvio bloccherebbe il prossimo «Condividi»
+        c.host.stop().await;
         c.record_error("host.start", &format!("{e:#}"), None);
-        c.host.state = crate::host::HostState::Error(format!("{e:#}"));
+        c.host.state = HostState::Error(format!("{e:#}"));
         c.host_available = false;
         c.publish_host();
-        return;
+        return false;
     }
-    c.publish_host();
-    let Some(api) = c.host.api_any() else { return };
+    let Some(api) = c.host.api_any() else { return false };
     drop(c);
     // Fino a 90 s, ma se il processo muore si smette subito di aspettare
     let mut ready = false;
@@ -419,59 +507,73 @@ pub async fn set_available(shared: Shared, available: bool) {
             ready = true;
             break;
         }
-        if !shared.lock().await.host.alive() {
-            break;
+        {
+            let mut c = shared.lock().await;
+            if c.host.epoch != epoch || !c.host.alive() {
+                break;
+            }
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
     if ready {
         // Amici rimossi mentre non si condivideva: via prima di accettare qualcuno
-        crate::access::revoke_pending(&shared).await;
+        crate::access::revoke_pending(shared).await;
     }
     let mut c = shared.lock().await;
-    if c.host_available {
-        let alive = c.host.alive();
-        c.guests.clear();
-        crate::access::emit_guests(&mut c);
-        if !(ready && alive) {
-            // Processo fermato: il prossimo «Condividi» riparte da capo invece di restare appeso
-            let why = c.host.failure_reason();
-            c.host.stop().await;
-            c.host_available = false;
-            let msg = match why {
-                Some(w) => format!("il motore host non è partito: {w}"),
-                None => "il motore host non risponde".into(),
-            };
-            c.record_error("host.start", &msg, None);
-            c.host.state = crate::host::HostState::Error(msg);
-            c.publish_host();
+    // Fermata (o fermata e ripartita) nel frattempo: di questa se ne occupa l'altra chiamata
+    if c.host.epoch != epoch {
+        return false;
+    }
+    c.guests.clear();
+    crate::access::emit_guests(&mut c);
+    if !(ready && c.host.alive()) {
+        // Processo fermato: il prossimo «Condividi» riparte da capo invece di restare appeso
+        let why = c.host.failure_reason();
+        c.host.stop().await;
+        c.host_available = false;
+        let msg = match why {
+            Some(w) => format!("il motore host non è partito: {w}"),
+            None => "il motore host non risponde".into(),
+        };
+        c.record_error("host.start", &msg, None);
+        c.host.state = HostState::Error(msg);
+        c.publish_host();
+        return false;
+    }
+    c.host.state = HostState::Ready;
+    c.publish_host();
+    drop(c);
+    // Permessi per ospite dentro Sunshine? Si scopre una volta per eseguibile; se cambia,
+    // un riavvio subito (prima che entri qualcuno) accende o spegne i dispositivi nel motore
+    let supported =
+        tokio::task::spawn_blocking(move || api.supports_client_inputs()).await.unwrap_or(false);
+    let mut c = shared.lock().await;
+    if c.host.epoch != epoch {
+        return false;
+    }
+    if supported != c.host.per_client {
+        c.host.per_client = supported;
+        if let Some(fp) = crate::host::Host::engine_fingerprint() {
+            let _ = c.db.set_meta("sunshine-per-client", &format!("{fp}:{supported}"));
+        }
+        if c.guests.is_empty() {
+            tracing::info!("filtro input per ospite: {supported}, riavvio del motore");
+            return true;
+        }
+    }
+    drop(c);
+    // Client degli amici allineati ai permessi appena l'host è pronto
+    crate::access::apply_all(shared).await;
+    false
+}
+
+/// Un avvio è già in corso: se ne aspetta l'esito invece di farne partire un altro.
+async fn wait_started(shared: &Shared) {
+    for _ in 0..240 {
+        if shared.lock().await.host.state != crate::host::HostState::Starting {
             return;
         }
-        c.host.state = crate::host::HostState::Ready;
-        c.publish_host();
-        drop(c);
-        // Permessi per ospite dentro Sunshine? Si scopre una volta per eseguibile; se cambia,
-        // un riavvio subito (prima che entri qualcuno) accende o spegne i dispositivi nel motore
-        let supported = tokio::task::spawn_blocking(move || api.supports_client_inputs())
-            .await
-            .unwrap_or(false);
-        let mut c = shared.lock().await;
-        if supported != c.host.per_client {
-            c.host.per_client = supported;
-            if let Some(fp) = crate::host::Host::engine_fingerprint() {
-                let _ = c.db.set_meta("sunshine-per-client", &format!("{fp}:{supported}"));
-            }
-            if c.guests.is_empty() {
-                drop(c);
-                tracing::info!("filtro input per ospite: {supported}, riavvio del motore");
-                Box::pin(set_available(shared.clone(), false)).await;
-                Box::pin(set_available(shared.clone(), true)).await;
-                return;
-            }
-        }
-        drop(c);
-        // Client degli amici allineati ai permessi appena l'host è pronto
-        crate::access::apply_all(&shared).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
 }
 
@@ -487,7 +589,12 @@ async fn host_watchdog(shared: Shared) {
     let mut restarts: Vec<std::time::Instant> = Vec::new();
     let mut silent = 0u8;
     let mut tick = 0u32;
+    let mut hosting = shared.lock().await.hosting.subscribe();
     loop {
+        // Fuori dalla condivisione nessun risveglio (§10)
+        if hosting.wait_for(|on| *on).await.is_err() {
+            return;
+        }
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         tick = tick.wrapping_add(1);
         let (ready, alive, api) = {
@@ -517,6 +624,10 @@ async fn host_watchdog(shared: Shared) {
         silent = 0;
         let why = {
             let mut c = shared.lock().await;
+            // «Interrompi» premuto durante il controllo: non va riacceso
+            if !c.host_available || c.host.state != crate::host::HostState::Ready {
+                continue;
+            }
             c.host.failure_reason().unwrap_or_else(|| "non risponde".into())
         };
         restarts.retain(|t| t.elapsed() < WATCHDOG_WINDOW);
@@ -537,6 +648,9 @@ async fn host_watchdog(shared: Shared) {
         tracing::warn!("motore host fermo ({why}): riavvio");
         {
             let mut c = shared.lock().await;
+            if !c.host_available {
+                continue;
+            }
             c.host.stop().await;
         }
         set_available(shared.clone(), true).await;
@@ -562,6 +676,76 @@ pub async fn ensure_host_ready(shared: &Shared) -> Result<(), String> {
     }
 }
 
+/// Eventi di Tailscale mentre la finestra è aperta: presenza subito e stato della rete in alto
+/// sempre vero. Nel tray basta il giro ogni minuto, e si risparmia un processo della CLI acceso
+/// tutto il giorno.
+async fn follow_network(shared: Shared) {
+    let (poke, events, mut open) = {
+        let c = shared.lock().await;
+        (c.poke.clone(), c.event_sender(), c.ui_open.subscribe())
+    };
+    loop {
+        if open.wait_for(|on| *on).await.is_err() {
+            return;
+        }
+        // Riletto ogni volta: Tailscale può essere stato installato nel frattempo
+        let ts = shared.lock().await.net.clone();
+        let watch = falco_net::diagnostics::watch_ipn(&ts, |state_changed| {
+            poke.notify_one();
+            if state_changed {
+                let _ = events.send(Notification::new(
+                    events::PRESENCE_CHANGED,
+                    json!({ "self": { "tailscale": true } }),
+                ));
+            }
+        });
+        tokio::select! {
+            () = watch => tokio::time::sleep(std::time::Duration::from_secs(30)).await,
+            () = async { let _ = open.wait_for(|on| !*on).await; } => {}
+        }
+    }
+}
+
+/// Legge identità e credenziali in background. Prima succedeva all'avvio, prima ancora di aprire
+/// l'IPC: su un Mac appena aggiornato la richiesta di password lasciava la finestra senza core.
+pub fn open_keychain(c: &Core, shared: Shared) {
+    c.keychain.send_replace(Keychain::Loading);
+    tokio::spawn(async move {
+        let read = tokio::task::spawn_blocking(|| {
+            crate::invites::read_oauth();
+            crate::identity::load_key()
+        })
+        .await;
+        let mut c = shared.lock().await;
+        let me = match read {
+            Ok(Ok(Some(key))) => crate::identity::Me::load(&c.db, key),
+            Ok(Ok(None)) => Ok(None),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(e.into()),
+        };
+        match me {
+            Ok(me) => {
+                // Un profilo creato nel frattempo resta
+                if c.me.is_none() {
+                    c.me = me;
+                }
+                let core = &mut *c;
+                migrate_provider(&mut core.config, &core.db);
+                c.keychain.send_replace(Keychain::Ready);
+                let has_profile = c.me.is_some();
+                c.emit(events::PRESENCE_CHANGED, json!({ "self": { "hasProfile": has_profile } }));
+                c.poke.notify_one();
+                crate::hub::poke();
+            }
+            Err(e) => {
+                let why = format!("{e:#}");
+                c.record_error("identity.load", &why, None);
+                c.keychain.send_replace(Keychain::Failed(why));
+            }
+        }
+    });
+}
+
 /// Corpo del runtime: server IPC e comandi dal tray. Errore se l'IPC non si apre: senza, la
 /// finestra non può collegarsi e un core acceso ma muto sarebbe peggio di uno chiuso.
 pub async fn run(
@@ -573,6 +757,7 @@ pub async fn run(
     shared.lock().await.refresh_tray();
 
     let server = tokio::spawn(crate::ipc::serve(shared.clone(), listener));
+    open_keychain(&*shared.lock().await, shared.clone());
     let presence_server = tokio::spawn(crate::fpp_server::run(shared.clone()));
     let presence_client = tokio::spawn(crate::social::run(shared.clone()));
     let access = tokio::spawn(crate::access::run(shared.clone()));
@@ -581,18 +766,7 @@ pub async fn run(
     let updates = tokio::spawn(crate::updater::run(shared.clone()));
     let hub = tokio::spawn(crate::hub::run(shared.clone()));
     let watchdog = tokio::spawn(host_watchdog(shared.clone()));
-    let ipn = {
-        let (ts, poke) = {
-            let c = shared.lock().await;
-            (c.net.clone(), c.poke.clone())
-        };
-        tokio::spawn(async move {
-            loop {
-                falco_net::diagnostics::watch_ipn(&ts, || poke.notify_one()).await;
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            }
-        })
-    };
+    let ipn = tokio::spawn(follow_network(shared.clone()));
     let available = shared.lock().await.config.config().host.available_on_start;
     if available {
         tokio::spawn(set_available(shared.clone(), true));

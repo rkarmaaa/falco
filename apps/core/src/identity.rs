@@ -31,25 +31,15 @@ pub struct Me {
 }
 
 impl Me {
-    /// Carica l'identità; `None` se l'utente non ha ancora fatto l'onboarding.
-    pub fn load(db: &Db) -> anyhow::Result<Option<Self>> {
-        let Some(identity) = load_key()? else { return Ok(None) };
+    /// Identità con la chiave già letta; `None` se l'utente non ha ancora fatto l'onboarding.
+    pub fn load(db: &Db, identity: Identity) -> anyhow::Result<Option<Self>> {
         let Some(json) = db.meta(META_PROFILE)? else { return Ok(None) };
         Ok(Some(Self { identity, stored: serde_json::from_str(&json)? }))
     }
 
-    /// Prima configurazione, nome validato. Una chiave già nel portachiavi si riusa:
-    /// rigenerarla cambierebbe l'ID e gli amici non ci riconoscerebbero più.
-    pub fn create(db: &Db, name: &str, now: i64) -> anyhow::Result<Self> {
+    /// Prima configurazione, nome validato. La chiave viene da [`load_or_create_key`].
+    pub fn create(db: &Db, identity: Identity, name: &str, now: i64) -> anyhow::Result<Self> {
         let name = validate_name(name)?;
-        let identity = match load_key()? {
-            Some(identity) => identity,
-            None => {
-                let identity = Identity::generate();
-                crate::secrets::set(KEY_SECRET, &BASE64URL_NOPAD.encode(&identity.secret_bytes()))?;
-                identity
-            }
-        };
         let me = Self { identity, stored: Stored { name, avatar: None, updated_at: now } };
         me.save(db)?;
         Ok(me)
@@ -112,7 +102,19 @@ impl Me {
     }
 }
 
-fn load_key() -> anyhow::Result<Option<Identity>> {
+/// Chiave nel portachiavi, o una nuova. Quella esistente si riusa: rigenerarla cambierebbe l'ID e
+/// gli amici non ci riconoscerebbero più. Bloccante come [`load_key`].
+pub fn load_or_create_key() -> anyhow::Result<Identity> {
+    if let Some(identity) = load_key()? {
+        return Ok(identity);
+    }
+    let identity = Identity::generate();
+    crate::secrets::set(KEY_SECRET, &BASE64URL_NOPAD.encode(&identity.secret_bytes()))?;
+    Ok(identity)
+}
+
+/// Bloccante, anche per minuti: macOS può chiedere la password del portachiavi e aspettare.
+pub fn load_key() -> anyhow::Result<Option<Identity>> {
     let Some(secret) = crate::secrets::get(KEY_SECRET)? else { return Ok(None) };
     let bytes: [u8; 32] = BASE64URL_NOPAD
         .decode(secret.as_bytes())

@@ -2,6 +2,35 @@
 
 Formato [Keep a Changelog](https://keepachangelog.com/it/1.1.0/), versioni [SemVer](https://semver.org/lang/it/).
 
+## [1.0.0-rc.18] - 2027-01-01 · Beta
+
+### Modificato
+
+- Pulsante in basso: «Condividi schermo» e «Interrompi» al posto di «Avvia» e «Attivo». Con ospiti collegati chiede conferma; durante l'avvio si può annullare.
+- La rete in alto è un pulsante che apre Impostazioni → Rete. Un aggiornamento pronto si vede su Impostazioni e si installa da lì.
+- Amici: schede più larghe, sessioni piene indicate, avviso quando la ricerca non trova nessuno, conferma dopo «Invitalo a giocare».
+- Condividi: gli ospiti prima della qualità; conferma prima di rimuovere un dispositivo. Il link di stream dice cosa potrà fare chi entra.
+- Meno memoria e processi: nel tray Falco non tiene più accesa la CLI di Tailscale (circa 40 MB) e non la avvia ogni minuto; il monitor degli input gira solo con la finestra aperta; le connessioni al Falco Hub si riusano.
+- Finestra: viste caricate quando servono, niente sfocature né animazioni continue a riposo.
+
+### Corretto
+
+- macOS: se il sistema chiedeva la password del portachiavi, il servizio non rispondeva e la finestra restava senza Falco. Ora parte subito e la finestra spiega cosa fare.
+- Un amico che bussava una seconda volta veniva sempre rifiutato.
+- Aprendo Falco dalla notifica, chi stava bussando non compariva. Gli avvisi spariscono quando la richiesta finisce.
+- «Esci» non faceva nulla mentre si bussava o ci si collegava.
+- Un avvio della condivisione interrotto a metà restava «in avvio» per sempre; premere due volte «Condividi» scollegava gli ospiti.
+- Dopo un cambio di qualità lo stream nuovo poteva non entrare nella finestra di Falco.
+- Cambiare un'impostazione mentre ci si collegava riportava alla lista degli amici.
+- Aprire la scheda di un amico con il ruolo scaduto glielo riassegnava. Rifare un invito toglieva l'amico dai preferiti.
+- Due ospiti insieme potevano superare il numero massimo.
+- Dottore di rete e installazione della rete davano «core non raggiungibile» dopo 15 secondi.
+- Accesso a Headscale e collegamento alla rete Falco: errori nascosti o falsi dopo 5 secondi.
+- Le fasce orarie degli amici seguono il cambio dell'ora legale senza riavviare.
+- La latenza degli amici era circa il doppio di quella vera.
+- Senza rete all'avvio, il controllo degli aggiornamenti si ripete dopo mezz'ora invece di 6 ore.
+- Pacchetto macOS: la compilazione non aspetta più i Mac ARM di GitHub, spesso introvabili, e ogni passo ha un tempo massimo. L'app viene avviata per prova prima di pubblicarla.
+
 ## [1.0.0-rc.17] - 2026-12-29 · Beta
 
 ### Modificato

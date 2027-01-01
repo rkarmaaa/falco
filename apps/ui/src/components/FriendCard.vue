@@ -16,7 +16,8 @@ const ring = computed(() =>
 );
 const activity = computed(() => {
   const f = props.friend;
-  if (f.state === 'playing') return t('friends.activity.playing', { n: f.slotsFree ?? 0 }, f.slotsFree ?? 0);
+  // Sessione piena: il core lo dà «online», ma chi guarda deve sapere perché non c'è «Entra»
+  if (f.state === 'playing' || (f.slotsFree === 0 && f.state !== 'offline')) return t('friends.activity.playing', { n: f.slotsFree ?? 0 }, f.slotsFree ?? 0);
   if (f.remote) return t('friends.notConnected');
   if (f.state === 'offline' && f.lastSeen) return t('friends.activity.seen', { when: ago(f.lastSeen) });
   return t(`friends.state.${f.state}`);
@@ -30,7 +31,7 @@ function ago(ts: number): string {
 
 <template>
   <li class="friend" :class="[friend.state, { selected }]">
-    <button type="button" class="main" @click="emit('open')">
+    <button type="button" class="main" :disabled="friend.remote" @click="emit('open')">
       <UiAvatar class="avatar" :name="friend.name" :src="friend.avatarUrl" :accent="friend.accent" :size="40" :status="ring" />
       <span class="info">
         <span class="name">
@@ -75,6 +76,11 @@ function ago(ts: number): string {
     padding: $sp-3 $sp-4;
     border-radius: $r-card;
     text-align: left;
+
+    // Solo sul Hub: nessuna scheda da aprire finché non ci si collega
+    &:disabled {
+      cursor: default;
+    }
 
     .info {
       display: grid;

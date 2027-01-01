@@ -32,6 +32,7 @@ semver = "1"
 image.workspace = true
 webp.workspace = true
 sha2.workspace = true
+time.workspace = true
 axum.workspace = true
 data-encoding.workspace = true
 ureq.workspace = true

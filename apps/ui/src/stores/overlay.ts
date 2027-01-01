@@ -95,6 +95,9 @@ export function useStreamOverlay(active: Ref<boolean>, message: Ref<PlainToast |
   }
 
   watch([items, active], async () => {
+    // Niente da mostrare né da togliere: nessun messaggio tra le finestre
+    const show = active.value && items.value.length > 0;
+    if (!show && !open) return;
     await place();
     await push();
   }, { deep: true });
