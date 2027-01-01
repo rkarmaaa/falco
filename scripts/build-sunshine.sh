@@ -11,7 +11,8 @@ src="${FALCO_SUNSHINE_SRC:-$root/../falco-sunshine}"
 patches="$root/engines/patches/sunshine"
 out="$root/target/sunshine"
 
-deps=(git cmake ninja boost cppwinrt curl-winssl miniupnpc onevpl openssl opus toolchain MinHook)
+# libvpl: prima si chiamava onevpl, tolto da MSYS2 a fine 2026
+deps=(git cmake ninja boost cppwinrt curl-winssl miniupnpc libvpl openssl opus toolchain MinHook)
 # MSYS2 l'ha tolta da gcc (16.2.0-9): serve al collegamento statico
 [[ -f /ucrt64/lib/libatomic.a ]] || deps+=(libatomic)
 missing=()

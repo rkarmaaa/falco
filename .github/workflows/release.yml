@@ -13,45 +13,7 @@ permissions:
 
 jobs:
   sunshine:
-    name: Sunshine di Falco
-    runs-on: windows-2022
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        id: cache
-        with:
-          path: target/sunshine
-          key: sunshine-${{ hashFiles('engines/patches/sunshine/*.patch', 'scripts/build-sunshine.sh') }}
-      - uses: msys2/setup-msys2@v2
-        if: steps.cache.outputs.cache-hit != 'true'
-        with:
-          msystem: UCRT64
-          update: true
-          install: git
-      # Compila anche i test delle nostre patch e li esegue
-      - name: Compilazione e test
-        if: steps.cache.outputs.cache-hit != 'true'
-        shell: msys2 {0}
-        env:
-          FALCO_SUNSHINE_TESTS: "ON"
-          FALCO_JOBS: "4"
-          MSYS2_ARG_CONV_EXCL: ""
-        run: |
-          export FALCO_SUNSHINE_SRC="$(cygpath -u "$RUNNER_TEMP")/falco-sunshine"
-          bash scripts/build-sunshine.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: sunshine
-          path: target/sunshine/sunshine.exe
-          if-no-files-found: error
-      # Per leggere i crash: non entra nel pacchetto (ADR 0021)
-      - uses: actions/upload-artifact@v4
-        with:
-          name: sunshine-debug
-          path: target/sunshine/sunshine.debug
-          if-no-files-found: error
-          retention-days: 90
+    uses: ./.github/workflows/sunshine.yml
 
   windows:
     name: Pacchetto · windows-x64
